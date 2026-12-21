@@ -454,21 +454,28 @@ func (s *GeminiToChatStreamState) ConvertChunk(geminiResponse *dto.GeminiChatRes
 	return responses, nil
 }
 
+func (s *GeminiToChatStreamState) incompletePartialToolError() error {
+	if len(s.partialToolByCandidate) == 0 {
+		return nil
+	}
+	candidateIndexes := make([]int64, 0, len(s.partialToolByCandidate))
+	for candidateIndex := range s.partialToolByCandidate {
+		candidateIndexes = append(candidateIndexes, candidateIndex)
+	}
+	sort.Slice(candidateIndexes, func(i, j int) bool {
+		return candidateIndexes[i] < candidateIndexes[j]
+	})
+	candidateIndex := candidateIndexes[0]
+	partial := s.partialToolByCandidate[candidateIndex]
+	return fmt.Errorf("Gemini stream ended with an incomplete function call for candidate %d (id %q, name %q)", candidateIndex, partial.id, partial.name)
+}
+
 func (s *GeminiToChatStreamState) Finalize(model string) ([]*dto.ChatCompletionsStreamResponse, error) {
 	if s == nil {
 		return nil, nil
 	}
-	if len(s.partialToolByCandidate) > 0 {
-		candidateIndexes := make([]int64, 0, len(s.partialToolByCandidate))
-		for candidateIndex := range s.partialToolByCandidate {
-			candidateIndexes = append(candidateIndexes, candidateIndex)
-		}
-		sort.Slice(candidateIndexes, func(i, j int) bool {
-			return candidateIndexes[i] < candidateIndexes[j]
-		})
-		candidateIndex := candidateIndexes[0]
-		partial := s.partialToolByCandidate[candidateIndex]
-		return nil, fmt.Errorf("Gemini stream ended with an incomplete function call for candidate %d (id %q, name %q)", candidateIndex, partial.id, partial.name)
+	if err := s.incompletePartialToolError(); err != nil {
+		return nil, err
 	}
 	if s.finishEmitted {
 		return nil, nil

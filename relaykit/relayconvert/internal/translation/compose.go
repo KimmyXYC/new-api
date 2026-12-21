@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
@@ -14,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_responses"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/claude"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/gemini"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
@@ -198,6 +200,7 @@ func Request(ctx context.Context, info convmeta.Meta, target types.RelayFormat, 
 	for _, t := range r.turns {
 		if t.role == "system" || t.role == "developer" {
 			if !seenConversation && target != Chat {
+				prevSystem := r.system
 				if r.system != "" {
 					r.system += "\n"
 				}
@@ -208,6 +211,9 @@ func Request(ctx context.Context, info convmeta.Meta, target types.RelayFormat, 
 						hasCC = true
 						break
 					}
+				}
+				if hasCC && len(r.systemBlocks) == 0 && prevSystem != "" {
+					r.systemBlocks = append(r.systemBlocks, part{kind: "text", text: prevSystem})
 				}
 				if hasCC || len(r.systemBlocks) > 0 {
 					r.systemBlocks = append(r.systemBlocks, t.parts...)
@@ -225,6 +231,17 @@ func Request(ctx context.Context, info convmeta.Meta, target types.RelayFormat, 
 			t.restored = true
 		}
 		for j, p := range t.parts {
+			if p.kind == "result" && target != Chat {
+				if items, ok := p.args.([]any); ok && isChatToolOutputItems(items) {
+					text, resolvedMedia, err := resolveChatToolResultParts(ctx, target, items)
+					if err != nil {
+						return nil, err
+					}
+					t.parts[j].args = text
+					t.parts[j].resultMedia = append(t.parts[j].resultMedia, resolvedMedia...)
+				}
+				continue
+			}
 			if p.kind != "attachment" {
 				continue
 			}
@@ -242,6 +259,11 @@ func Request(ctx context.Context, info convmeta.Meta, target types.RelayFormat, 
 			}
 			if b.Type == dto.ContentTypeFile {
 				if f := b.GetFile(); f != nil && f.FileId != "" && f.FileData == "" {
+					if target == Claude || target == Gemini {
+						convdiag.Add(ctx, types.ConversionDiagnostic{Code: "unsupported_file_id", Message: fmt.Sprintf("%s does not support OpenAI file_id references", target), Severity: types.ConversionDiagnosticWarning})
+						t.parts[j] = part{}
+						continue
+					}
 					t.parts[j] = part{kind: "file_ref", id: f.FileId, name: f.FileName, cacheControl: p.cacheControl}
 					continue
 				}
@@ -314,4 +336,88 @@ func isClaudeToolResultOnly(blocks []dto.ClaudeMediaMessage) bool {
 		}
 	}
 	return true
+}
+
+func isChatToolOutputItems(items []any) bool {
+	for _, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch m["type"] {
+		case dto.ContentTypeImageURL, dto.ContentTypeInputAudio, dto.ContentTypeFile:
+			return true
+		}
+	}
+	return false
+}
+
+func resolveChatToolResultParts(ctx context.Context, target types.RelayFormat, items []any) (string, []part, error) {
+	var texts []string
+	var resolved []part
+	for _, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			if s, ok := item.(string); ok && s != "" {
+				texts = append(texts, s)
+			}
+			continue
+		}
+		kind, _ := m["type"].(string)
+		if kind == "text" {
+			if s, _ := m["text"].(string); s != "" {
+				texts = append(texts, s)
+			}
+			continue
+		}
+		var b dto.MediaContent
+		if err := kitutil.Unmarshal(raw(m), &b); err != nil {
+			continue
+		}
+		if b.Type == dto.ContentTypeInputAudio {
+			if audio := b.GetInputAudio(); audio != nil && audio.Data != "" {
+				if target == Claude {
+					convdiag.Add(ctx, types.ConversionDiagnostic{Code: "unsupported_audio_input", Message: "Anthropic Messages does not support audio input", Severity: types.ConversionDiagnosticWarning})
+					continue
+				}
+				resolved = append(resolved, part{kind: "media", media: &dto.GeminiInlineData{Data: audio.Data, MimeType: audioMime(audio.Format)}})
+			}
+			continue
+		}
+		if b.Type == dto.ContentTypeFile {
+			if f := b.GetFile(); f != nil && f.FileId != "" && f.FileData == "" {
+				if target == Claude || target == Gemini {
+					convdiag.Add(ctx, types.ConversionDiagnostic{Code: "unsupported_file_id", Message: fmt.Sprintf("%s does not support OpenAI file_id references", target), Severity: types.ConversionDiagnosticWarning})
+					continue
+				}
+				resolved = append(resolved, part{kind: "file_ref", id: f.FileId, name: f.FileName})
+				continue
+			}
+		}
+		src := b.ToFileSource()
+		if src == nil {
+			continue
+		}
+		detail := "auto"
+		if img := b.GetImageMedia(); img != nil && img.Detail != "" {
+			detail = img.Detail
+		}
+		fileName := ""
+		if f := b.GetFile(); f != nil {
+			fileName = f.FileName
+		}
+		if target == Responses && src.IsURL() {
+			resolved = append(resolved, part{kind: "media", detail: detail, name: fileName, file: &dto.GeminiFileData{FileUri: src.GetRawData(), MimeType: "image/*"}})
+			continue
+		}
+		data, mime, err := media.ResolveBase64Data(ctx, src)
+		if err != nil {
+			return "", nil, err
+		}
+		if target == Gemini && !gemini.IsSupportedMimeType(mime) {
+			return "", nil, fmt.Errorf("mime type is not supported by Gemini: %s", mime)
+		}
+		resolved = append(resolved, part{kind: "media", detail: detail, name: fileName, media: &dto.GeminiInlineData{Data: data, MimeType: mime}})
+	}
+	return strings.Join(texts, "\n"), resolved, nil
 }

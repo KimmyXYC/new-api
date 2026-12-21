@@ -59,34 +59,40 @@ func (r *request) readResponses(input json.RawMessage) error {
 		t := turn{role: role}
 		switch kind {
 		case "message", "":
-			if text := str(item["content"]); text != "" {
-				t.add(part{kind: "text", text: text})
-			} else {
-				var content any
-				if err := kitutil.Unmarshal(item["content"], &content); err != nil {
+			rawContent := item["content"]
+			if len(rawContent) == 0 || string(rawContent) == "null" {
+				break
+			}
+			if kitutil.GetJsonType(rawContent) == "string" {
+				if text := str(rawContent); text != "" {
+					t.add(part{kind: "text", text: text})
+				}
+				break
+			}
+			var content any
+			if err := kitutil.Unmarshal(rawContent, &content); err != nil {
+				return err
+			}
+			if role == "assistant" || role == "system" || role == "developer" {
+				var blocks []dto.ResponsesOutputContent
+				if err := kitutil.Unmarshal(rawContent, &blocks); err != nil {
 					return err
 				}
-				if role == "assistant" || role == "system" || role == "developer" {
-					var blocks []dto.ResponsesOutputContent
-					if err := kitutil.Unmarshal(item["content"], &blocks); err != nil {
-						return err
-					}
-					for _, b := range blocks {
-						if b.Type == "refusal" {
-							refusal := b.Refusal
-							if refusal == "" {
-								refusal = b.Text
-							}
-							if refusal != "" {
-								t.add(part{kind: "refusal", text: refusal})
-							}
-							continue
+				for _, b := range blocks {
+					if b.Type == "refusal" {
+						refusal := b.Refusal
+						if refusal == "" {
+							refusal = b.Text
 						}
-						t.add(part{kind: "text", text: b.Text})
+						if refusal != "" {
+							t.add(part{kind: "refusal", text: refusal})
+						}
+						continue
 					}
-				} else {
-					t.add(part{kind: "rich", args: content})
+					t.add(part{kind: "text", text: b.Text})
 				}
+			} else {
+				t.add(part{kind: "rich", args: content})
 			}
 		case "function_call_output", "custom_tool_call_output":
 			t.role = "user"
@@ -586,7 +592,7 @@ func (t turn) items() ([]any, error) {
 				switch a := p.args.(type) {
 				case []any, []dto.ClaudeMediaMessage:
 					var err error
-					out, err = claudemessages.ToolOutput(a)
+					out, err = claudeOrResponsesToolOutput(a)
 					if err != nil {
 						return nil, err
 					}
@@ -619,6 +625,13 @@ func (t turn) items() ([]any, error) {
 }
 
 func mediaToResponsesBlock(p part) map[string]any {
+	if p.kind == "file_ref" {
+		block := map[string]any{"type": "input_file", "file_id": p.id}
+		if p.name != "" {
+			block["filename"] = p.name
+		}
+		return block
+	}
 	var url, mime string
 	if p.media != nil {
 		mime = p.media.MimeType
@@ -686,11 +699,78 @@ func isResponsesToolOutputItems(items []any) bool {
 		switch m["type"] {
 		case "input_text", "input_image", "input_file":
 			return true
-		case "image", "document", "image_url", "input_audio", "file":
+		case "text", "image", "document", "image_url", "input_audio", "file":
 			return false
 		}
 	}
-	return true
+	return false
+}
+
+func claudeOrResponsesToolOutput(content any) (any, error) {
+	var blocks []dto.ClaudeMediaMessage
+	if err := kitutil.Unmarshal(raw(content), &blocks); err != nil {
+		return claudemessages.ToolOutput(content)
+	}
+	hasSpecialDoc := false
+	for _, b := range blocks {
+		if b.Type == "document" && b.Source != nil && (b.Source.Type == "text" || b.Source.Type == "url") {
+			hasSpecialDoc = true
+			break
+		}
+	}
+	if !hasSpecialDoc {
+		return claudemessages.ToolOutput(content)
+	}
+	parts := make([]map[string]any, 0, len(blocks))
+	for _, b := range blocks {
+		switch b.Type {
+		case "text", "input_text":
+			parts = append(parts, map[string]any{"type": "input_text", "text": b.GetText()})
+		case "document":
+			if b.Source == nil {
+				continue
+			}
+			switch b.Source.Type {
+			case "text":
+				data, _ := b.Source.Data.(string)
+				parts = append(parts, map[string]any{"type": "input_text", "text": formatDocText(part{text: data, docTitle: b.Title})})
+			case "url":
+				if b.Source.Url != "" {
+					parts = append(parts, map[string]any{"type": "input_file", "file_url": b.Source.Url})
+				}
+			default:
+				data, _ := b.Source.Data.(string)
+				if data != "" {
+					mime := b.Source.MediaType
+					if mime == "" {
+						mime = "application/pdf"
+					}
+					parts = append(parts, map[string]any{"type": "input_file", "file_data": "data:" + mime + ";base64," + data})
+				}
+			}
+		case "image":
+			if b.Source == nil {
+				continue
+			}
+			url := b.Source.Url
+			if url == "" {
+				if data, _ := b.Source.Data.(string); data != "" {
+					mime := b.Source.MediaType
+					if mime == "" {
+						mime = "image/png"
+					}
+					url = "data:" + mime + ";base64," + data
+				}
+			}
+			if url != "" {
+				parts = append(parts, map[string]any{"type": "input_image", "image_url": url, "detail": "auto"})
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return claudemessages.ToolOutput(content)
+	}
+	return parts, nil
 }
 
 func extractMultimodalToolResultForGemini(ctx context.Context, items []any) ([]string, []dto.GeminiPart, []dto.GeminiPart, error) {

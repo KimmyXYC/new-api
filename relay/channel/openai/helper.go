@@ -261,28 +261,33 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 		helper.Done(c)
 
 	case types.RelayFormatClaude:
-		var streamResponse dto.ChatCompletionsStreamResponse
-		if err := common.Unmarshal(common.StringToByteSlice(lastStreamData), &streamResponse); err != nil {
-			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
-			return
+		claudeInfo := info.EnsureClaudeConvertInfo()
+		claudeInfo.Usage = usage
+		if lastStreamData != "" {
+			var streamResponse dto.ChatCompletionsStreamResponse
+			if err := common.Unmarshal(common.StringToByteSlice(lastStreamData), &streamResponse); err != nil {
+				common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
+			} else {
+				result, err := service.ConvertStreamResponse(c, info, types.RelayFormatClaude, &streamResponse)
+				if err != nil {
+					common.SysLog(common.LogText("error converting Claude stream response: %s", err.Error()))
+				} else if claudeResponses, ok := result.Value.([]*dto.ClaudeResponse); !ok {
+					common.SysLog(common.LogText("expected Claude stream responses, got %T", result.Value))
+				} else {
+					for _, resp := range claudeResponses {
+						_ = helper.ClaudeData(c, *resp)
+					}
+				}
+			}
 		}
-
-		info.ClaudeConvertInfo.Usage = usage
-
-		result, err := service.ConvertStreamResponse(c, info, types.RelayFormatClaude, &streamResponse)
-		if err != nil {
-			common.SysLog(common.LogText("error converting Claude stream response: %s", err.Error()))
-			return
+		if finalResponses, err := relayconvert.FinalizeChatClaudeFrame(info); err != nil {
+			common.SysLog(common.LogText("error finalizing Claude stream response: %s", err.Error()))
+		} else {
+			for _, resp := range finalResponses {
+				_ = helper.ClaudeData(c, *resp)
+			}
 		}
-		claudeResponses, ok := result.Value.([]*dto.ClaudeResponse)
-		if !ok {
-			common.SysLog(common.LogText("expected Claude stream responses, got %T", result.Value))
-			return
-		}
-		for _, resp := range claudeResponses {
-			_ = helper.ClaudeData(c, *resp)
-		}
-		info.ClaudeConvertInfo.Done = true
+		claudeInfo.Done = true
 
 	case types.RelayFormatGemini:
 		var streamResponse dto.ChatCompletionsStreamResponse

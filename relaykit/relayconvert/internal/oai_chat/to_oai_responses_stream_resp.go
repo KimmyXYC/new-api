@@ -388,7 +388,8 @@ func FinalizeChatCompletionsStreamToResponses(state *ChatToResponsesStreamState)
 	if state == nil || state.finalized {
 		return nil
 	}
-	events := state.doneDeltaEvents()
+	events := state.ensureCreated()
+	events = append(events, state.doneDeltaEvents()...)
 	state.finalized = true
 	resp := state.finalResponse()
 	eventType := responsesEventCompleted

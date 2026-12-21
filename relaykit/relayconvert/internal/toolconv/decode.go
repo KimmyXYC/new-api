@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -255,6 +256,24 @@ func extractOpenAIResponsesRequest(request any) (any, Set, error) {
 					rawTool["name"] = unique
 					if updated, err := rawJSON(rawTool); err == nil {
 						definition.Raw = updated
+					}
+				}
+			}
+			if set.Choice != nil {
+				if set.Choice.Mode == ChoiceNamed && set.Choice.Namespace == definition.Namespace && set.Choice.OriginalName == definition.OriginalName {
+					set.Choice.Name = unique
+				} else if set.Choice.Mode == ChoiceOpaque && set.Choice.NativeType == responsesCustomToolType && len(set.Choice.Raw) > 0 {
+					var rawChoice map[string]any
+					if err := kitutil.Unmarshal(set.Choice.Raw, &rawChoice); err == nil {
+						choiceNS := strings.TrimSpace(kitutil.Interface2String(rawChoice["namespace"]))
+						choiceName := strings.TrimSpace(kitutil.Interface2String(rawChoice["name"]))
+						if choiceNS == definition.Namespace && choiceName == definition.OriginalName {
+							rawChoice["name"] = unique
+							delete(rawChoice, "namespace")
+							if updated, err := rawJSON(rawChoice); err == nil {
+								set.Choice.Raw = updated
+							}
+						}
 					}
 				}
 			}
@@ -654,7 +673,12 @@ func decodeGeminiDefinitions(raw json.RawMessage) ([]Definition, error) {
 			})
 		}
 	}
+	keys := make([]string, 0, len(tool))
 	for key := range tool {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
 		var kind Kind
 		var nativeType string
 		switch key {
@@ -839,12 +863,13 @@ func decodeOpenAIResponsesChoice(raw json.RawMessage) (*Choice, error) {
 	}
 	toolType := strings.TrimSpace(kitutil.Interface2String(value["type"]))
 	if toolType == "function" {
-		name := strings.TrimSpace(kitutil.Interface2String(value["name"]))
-		if name == "" {
+		origName := strings.TrimSpace(kitutil.Interface2String(value["name"]))
+		if origName == "" {
 			return nil, fmt.Errorf("Responses function tool_choice requires name")
 		}
-		name = convmeta.NamespacedToolName(strings.TrimSpace(kitutil.Interface2String(value["namespace"])), name)
-		return &Choice{Mode: ChoiceNamed, Kind: KindFunction, Name: name}, nil
+		ns := strings.TrimSpace(kitutil.Interface2String(value["namespace"]))
+		name := convmeta.NamespacedToolName(ns, origName)
+		return &Choice{Mode: ChoiceNamed, Kind: KindFunction, Name: name, Namespace: ns, OriginalName: origName}, nil
 	}
 	if isOpenAIResponsesWebSearchType(toolType) {
 		return &Choice{Mode: ChoiceNamed, Kind: KindWebSearch, Name: "web_search", NativeType: toolType, Raw: cloneRaw(raw)}, nil

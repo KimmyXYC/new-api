@@ -18,7 +18,7 @@ func (s *ChatToResponsesStreamState) OutputDelta(kind, value string, call dto.To
 	}
 	out := s.ensureCreated()
 	switch kind {
-	case "text":
+	case "text", "refusal":
 		out = append(out, s.appendTextDelta(value)...)
 	case "thinking":
 		out = append(out, s.appendReasoningDelta(value)...)

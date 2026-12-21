@@ -125,3 +125,31 @@ func chatClaudeFrame(in *dto.ChatCompletionsStreamResponse, info convmeta.Meta) 
 	}
 	return out, nil
 }
+
+// FinalizeChatClaudeFrame flushes any delayed Claude terminal frames or
+// buffered tool calls on the frame-at-a-time OpenAI Chat -> Claude path.
+func FinalizeChatClaudeFrame(info convmeta.Meta) ([]*dto.ClaudeResponse, error) {
+	if info == nil {
+		return nil, nil
+	}
+	meta := info.EnsureClaudeConvertInfo()
+	if meta == nil {
+		return nil, nil
+	}
+	s, _ := meta.TranslationState.(*translation.Stream)
+	if s == nil {
+		return nil, nil
+	}
+	if meta.Usage != nil {
+		s.SetStreamUsage(meta.Usage)
+	}
+	frames, _, err := s.Finalize(info)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*dto.ClaudeResponse, 0, len(frames))
+	for _, frame := range frames {
+		out = append(out, frame.(*dto.ClaudeResponse))
+	}
+	return out, nil
+}
