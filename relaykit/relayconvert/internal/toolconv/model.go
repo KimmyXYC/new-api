@@ -62,6 +62,9 @@ type Definition struct {
 	// Namespace is the Responses tool namespace the definition was declared
 	// in. Name and Function.Name already hold the flattened upstream name.
 	Namespace string
+	// OriginalName is the pre-flattening tool name when Namespace is set or
+	// when collision disambiguation renamed the wire function.
+	OriginalName string
 }
 
 type ChoiceMode string

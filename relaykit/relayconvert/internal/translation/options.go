@@ -181,13 +181,29 @@ func (r request) chatRequest(ctx context.Context, info convmeta.Meta) (*dto.Gene
 					m.ReasoningDetails = details(p.signature)
 				}
 			case "text":
-				content = append(content, dto.MediaContent{Type: "text", Text: p.text})
+				content = append(content, dto.MediaContent{Type: "text", Text: p.text, CacheControl: p.cacheControl})
+			case "refusal":
+				refusal := p.text
+				m.Refusal = &refusal
+			case "doc_text":
+				content = append(content, dto.MediaContent{Type: "text", Text: formatDocText(p), CacheControl: p.cacheControl})
+			case "file_ref":
+				content = append(content, dto.MediaContent{Type: dto.ContentTypeFile, File: &dto.MessageFile{FileId: p.id, FileName: p.name}, CacheControl: p.cacheControl})
 			case "media":
+				if p.media != nil && strings.HasPrefix(strings.ToLower(p.media.MimeType), "audio/") {
+					content = append(content, dto.MediaContent{
+						Type:         dto.ContentTypeInputAudio,
+						InputAudio:   &dto.MessageInputAudio{Data: p.media.Data, Format: audioFormatFromMime(p.media.MimeType)},
+						CacheControl: p.cacheControl,
+					})
+					continue
+				}
 				b, reason := geminichat.MediaContent(p.media, p.file)
 				if reason != "" {
 					convdiag.Add(ctx, types.ConversionDiagnostic{Code: "unsupported_media_type", Severity: types.ConversionDiagnosticError, Message: reason})
 					continue
 				}
+				b.CacheControl = p.cacheControl
 				content = append(content, b)
 			case "rich":
 				x, err := oairesponses.ChatContent(ctx, p.args)
@@ -205,6 +221,17 @@ func (r request) chatRequest(ctx context.Context, info convmeta.Meta) (*dto.Gene
 			case "result":
 				value := p.args
 				var more []any
+				if len(p.resultMedia) > 0 {
+					for _, mp := range p.resultMedia {
+						if mp.media != nil && strings.HasPrefix(strings.ToLower(mp.media.MimeType), "audio/") {
+							more = append(more, dto.MediaContent{Type: dto.ContentTypeInputAudio, InputAudio: &dto.MessageInputAudio{Data: mp.media.Data, Format: audioFormatFromMime(mp.media.MimeType)}})
+							continue
+						}
+						if mc, reason := geminichat.MediaContent(mp.media, mp.file); reason == "" {
+							more = append(more, mc)
+						}
+					}
+				}
 				if _, ok := r.source.(*dto.OpenAIResponsesRequest); ok {
 					value, more = oairesponses.ToolOutput(ctx, p.args)
 				} else if _, claude := r.source.(*dto.ClaudeRequest); claude && kitutil.GetJsonType(raw(value)) == "array" {
@@ -226,7 +253,7 @@ func (r request) chatRequest(ctx context.Context, info convmeta.Meta) (*dto.Gene
 				}
 			}
 		}
-		if len(content) == 1 && content[0].Type == "text" {
+		if len(content) == 1 && content[0].Type == "text" && len(content[0].CacheControl) == 0 {
 			m.Content = content[0].Text
 		} else if len(content) > 0 {
 			m.SetMediaContent(content)
@@ -234,7 +261,7 @@ func (r request) chatRequest(ctx context.Context, info convmeta.Meta) (*dto.Gene
 		if len(calls) > 0 {
 			m.SetToolCalls(calls)
 		}
-		if m.Content != nil || len(calls) > 0 {
+		if m.Content != nil || m.Refusal != nil || len(calls) > 0 {
 			v.Messages = append(v.Messages, m)
 		}
 	}

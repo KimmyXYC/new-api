@@ -122,6 +122,10 @@ func (s *Stream) claudeEvents(v *dto.ClaudeResponse) ([]event, error) {
 			}
 		case "text":
 			p.kind, p.text = "text", b.GetText()
+		default:
+			if isClaudeNativeToolBlock(b.Type) {
+				p.kind, p.raw = "native_block", raw(b)
+			}
 		}
 	case "content_block_delta":
 		if v.Delta == nil {
@@ -221,6 +225,9 @@ func (s *Stream) responseEvents(v *dto.ResponsesStreamResponse) ([]event, error)
 		} else if b.EncryptedContent != "" && v.Type == "response.output_item.done" {
 			s.seen[i] = true
 			p.kind, p.id, p.signature = "encrypted", b.ID, b.EncryptedContent
+		} else if v.Type == "response.output_item.done" && isResponsesNativeToolItem(b.Type) {
+			s.seen[i] = true
+			p.kind, p.raw = "native_block", raw(b)
 		}
 	case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
 		p.kind = "call"

@@ -15,6 +15,7 @@ import (
 	oaichat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_chat"
 	oairesponses "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_responses"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/toolconv"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/translation"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
@@ -502,6 +503,9 @@ func executeResponseSteps(c context.Context, info convmeta.Meta, from types.Rela
 		return nil, err
 	}
 	diagnostics = append(diagnostics, hostedDiagnostics...)
+	if from != target {
+		translation.Attach(info, from, responsePointer(response), current)
+	}
 
 	converters := make([]string, 0, len(steps))
 	for _, step := range steps {

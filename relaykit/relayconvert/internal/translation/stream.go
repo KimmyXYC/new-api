@@ -14,7 +14,7 @@ import (
 // soon as it arrives. Tools on protocols requiring complete JSON are buffered
 // separately by candidate and output index.
 func (s *Stream) remember(p part) {
-	s.bytes += len(p.text) + len(p.signature) + len(p.id) + len(p.name)
+	s.bytes += len(p.text) + len(p.signature) + len(p.id) + len(p.name) + len(p.raw)
 	if s.bytes > maxToken || len(s.native.parts) >= 256 {
 		s.native.parts = nil
 		s.bytes = maxToken + 1
@@ -33,7 +33,7 @@ func (s *Stream) remember(p part) {
 			s.native.parts[n-1].signature = p.signature
 			return
 		}
-	} else if p.kind != "redacted_thinking" && p.kind != "encrypted" && p.kind != "call" {
+	} else if p.kind != "redacted_thinking" && p.kind != "encrypted" && p.kind != "call" && p.kind != "native_block" {
 		return
 	}
 	s.native.add(p)
@@ -44,7 +44,7 @@ func (s *Stream) token(info convmeta.Meta) string {
 	}
 	visible := turn{}
 	for _, p := range s.native.parts {
-		if p.kind == "encrypted" || p.kind == "redacted_thinking" {
+		if p.kind == "encrypted" || p.kind == "redacted_thinking" || p.kind == "native_block" {
 			continue
 		}
 		if p.kind == "call" {
@@ -136,6 +136,9 @@ func (s *Stream) writeClaude(info convmeta.Meta, e event) []any {
 	return out
 }
 func (s *Stream) write(info convmeta.Meta, e event) ([]any, error) {
+	if e.kind == "native_block" {
+		return nil, nil
+	}
 	var out []any
 	switch s.To {
 	case Responses:
