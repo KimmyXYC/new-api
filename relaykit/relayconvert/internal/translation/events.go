@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/claude_messages"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/gemini_chat"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_chat"
@@ -25,6 +26,7 @@ type Stream struct {
 	histories                 map[int]turn
 	ignored                   map[int]bool
 	thinking                  map[int]bool
+	nativeBlocks              map[int]*nativeStreamBlock
 	tail                      *event
 	From, To                  types.RelayFormat
 	ID, Model                 string
@@ -49,9 +51,13 @@ type pending struct {
 	part
 	arguments strings.Builder
 }
+type nativeStreamBlock struct {
+	block dto.ClaudeMediaMessage
+	input strings.Builder
+}
 
 func NewStream(from, to types.RelayFormat, id, model string, created int64, include, sequence bool) *Stream {
-	s := &Stream{completed: map[int]bool{}, histories: map[int]turn{}, ignored: map[int]bool{}, thinking: map[int]bool{}, From: from, To: to, ID: id, Model: model, Created: created, IncludeUsage: include, calls: make(map[[2]int]*pending), seen: make(map[int]bool)}
+	s := &Stream{completed: map[int]bool{}, histories: map[int]turn{}, ignored: map[int]bool{}, thinking: map[int]bool{}, nativeBlocks: map[int]*nativeStreamBlock{}, From: from, To: to, ID: id, Model: model, Created: created, IncludeUsage: include, calls: make(map[[2]int]*pending), seen: make(map[int]bool)}
 	if from == Gemini {
 		s.partial = geminichat.NewGeminiToChatStreamState(id, created)
 	}
@@ -124,11 +130,21 @@ func (s *Stream) claudeEvents(v *dto.ClaudeResponse) ([]event, error) {
 			p.kind, p.text = "text", b.GetText()
 		default:
 			if isClaudeNativeToolBlock(b.Type) {
-				p.kind, p.raw = "native_block", raw(b)
+				if b.Type == "server_tool_use" || b.Type == "mcp_tool_use" {
+					s.nativeBlocks[index] = &nativeStreamBlock{block: *b}
+				} else {
+					p.kind, p.raw = "native_block", raw(b)
+				}
 			}
 		}
 	case "content_block_delta":
 		if v.Delta == nil {
+			return nil, nil
+		}
+		if nb := s.nativeBlocks[index]; nb != nil {
+			if v.Delta.Type == "input_json_delta" && v.Delta.PartialJson != nil {
+				nb.input.WriteString(*v.Delta.PartialJson)
+			}
 			return nil, nil
 		}
 		if s.ignored[index] {
@@ -151,6 +167,14 @@ func (s *Stream) claudeEvents(v *dto.ClaudeResponse) ([]event, error) {
 			if d.PartialJson != nil {
 				p.kind, p.text = "call", *d.PartialJson
 			}
+		}
+	case "content_block_stop":
+		if nb := s.nativeBlocks[index]; nb != nil {
+			delete(s.nativeBlocks, index)
+			if nb.input.Len() > 0 {
+				nb.block.Input = arguments(nb.input.String())
+			}
+			p.kind, p.raw = "native_block", raw(nb.block)
 		}
 	case "message_delta":
 		if v.Usage != nil {
@@ -216,11 +240,27 @@ func (s *Stream) responseEvents(v *dto.ResponsesStreamResponse) ([]event, error)
 		}
 		b := v.Item
 		if b.Type == "function_call" || b.Type == "custom_tool_call" {
-			p.kind, p.id, p.name = "call", b.CallId, b.Name
-			if old := s.calls[[2]int{0, i}]; old != nil && old.arguments.Len() > 0 {
-				return nil, nil
+			id := b.CallId
+			if id == "" {
+				id = b.ID
 			}
-			p.text = str(b.Arguments)
+			name := convmeta.NamespacedToolName(b.Namespace, b.Name)
+			argsText := str(b.Arguments)
+			if b.Type == "custom_tool_call" {
+				if input := b.InputString(); input != "" {
+					argsText = string(raw(map[string]string{"input": input}))
+				}
+			}
+			if old := s.calls[[2]int{0, i}]; old != nil {
+				if old.arguments.Len() > 0 || argsText == "" {
+					return nil, nil
+				}
+				// id and name were already emitted when the item was added; emit only arguments.
+				p.kind, p.text = "call", argsText
+				s.seen[i] = true
+				break
+			}
+			p.kind, p.id, p.name, p.text = "call", id, name, argsText
 			s.seen[i] = true
 		} else if b.EncryptedContent != "" && v.Type == "response.output_item.done" {
 			s.seen[i] = true
@@ -250,7 +290,7 @@ func (s *Stream) responseEvents(v *dto.ResponsesStreamResponse) ([]event, error)
 					continue
 				}
 				var t turn
-				t.response(b)
+				t.responseWithNative(b, true)
 				for _, q := range t.parts {
 					q.index = j
 					if q.kind == "call" {
@@ -329,6 +369,9 @@ func (s *Stream) decode(v any) ([]event, error) {
 			}
 			if v := d.GetContentString(); v != "" {
 				out = append(out, event{choice: c.Index, part: part{kind: "text", text: v}})
+			}
+			if d.Refusal != nil && *d.Refusal != "" {
+				out = append(out, event{choice: c.Index, part: part{kind: "text", text: *d.Refusal}})
 			}
 			if len(d.Annotations) > 0 {
 				out = append(out, event{choice: c.Index, part: part{kind: "annotations", text: string(d.Annotations)}})

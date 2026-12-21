@@ -98,6 +98,8 @@ func (c candidate) asCandidate() dto.GeminiChatCandidate {
 		case "text", "thinking":
 			b.Thought = p.kind == "thinking"
 			b.Text = p.text
+		case "refusal":
+			b.Text = p.text
 		case "call":
 			b.FunctionCall = &dto.FunctionCall{ID: p.id, FunctionName: p.name, Arguments: p.args}
 		case "media":
@@ -136,6 +138,9 @@ func (r response) render(info convmeta.Meta, to types.RelayFormat) (any, *dto.Us
 			if reasoning := c.text("thinking"); reasoning != "" {
 				m.ReasoningContent = &reasoning
 			}
+			if refusal := c.text("refusal"); refusal != "" {
+				m.Refusal = &refusal
+			}
 			var calls []dto.ToolCallResponse
 			for _, p := range c.parts {
 				if p.kind != "call" || p.name == "" {
@@ -164,7 +169,7 @@ func (r response) render(info convmeta.Meta, to types.RelayFormat) (any, *dto.Us
 	case Claude:
 		out := &dto.ClaudeResponse{Id: r.id, Type: "message", Model: r.model, Role: "assistant", StopReason: claudeStop(first.finish), Usage: claude.UsageFromOpenAI(r.usage)}
 		for _, p := range first.parts {
-			if p.kind == "encrypted" || p.kind == "redacted_thinking" {
+			if p.kind == "encrypted" || p.kind == "redacted_thinking" || p.kind == "native_block" {
 				continue
 			}
 			if p.kind == "call" {
@@ -204,6 +209,10 @@ func (r response) render(info convmeta.Meta, to types.RelayFormat) (any, *dto.Us
 					return nil, nil, err
 				}
 				item.Content = []dto.ResponsesOutputContent{{Type: "output_text", Text: p.text, Annotations: ann}}
+			case "refusal":
+				item.Type, item.Role, item.ID = "message", "assistant", fmt.Sprintf("%s_msg_%d", r.id, texts)
+				texts++
+				item.Content = []dto.ResponsesOutputContent{{Type: "refusal", Refusal: p.text}}
 			case "thinking":
 				item.Type, item.ID = "reasoning", fmt.Sprintf("%s_reasoning_%d", r.id, thoughts)
 				thoughts++

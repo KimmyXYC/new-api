@@ -53,6 +53,9 @@ var canonical = func() cbor.EncMode {
 
 func (t turn) digest() ([32]byte, bool) {
 	fields := []any{t.text("text"), t.text("thinking")}
+	if ref := t.text("refusal"); ref != "" {
+		fields = append(fields, ref)
+	}
 	for _, p := range t.parts {
 		switch p.kind {
 		case "call":
@@ -125,7 +128,7 @@ func (t turn) recover(info convmeta.Meta, target types.RelayFormat) ([]part, boo
 	if digest, ok := t.digest(); !ok || digest != e.Digest {
 		return nil, false
 	}
-	remaining := map[string]string{"text": t.text("text"), "thinking": t.text("thinking")}
+	remaining := map[string]string{"text": t.text("text"), "thinking": t.text("thinking"), "refusal": t.text("refusal")}
 	var calls, media []part
 	for _, p := range t.parts {
 		switch p.kind {
@@ -139,7 +142,7 @@ func (t turn) recover(info convmeta.Meta, target types.RelayFormat) ([]part, boo
 	for _, r := range e.Layout {
 		p := part{kind: r.Kind, id: r.ID, signature: r.Signature}
 		switch r.Kind {
-		case "text", "thinking":
+		case "text", "thinking", "refusal":
 			s := remaining[r.Kind]
 			if r.Size < 0 || r.Size > len(s) {
 				return nil, false
@@ -168,7 +171,7 @@ func (t turn) recover(info convmeta.Meta, target types.RelayFormat) ([]part, boo
 		}
 		parts = append(parts, p)
 	}
-	if len(calls)+len(media)+len(remaining["thinking"])+len(remaining["text"]) != 0 {
+	if len(calls)+len(media)+len(remaining["thinking"])+len(remaining["text"])+len(remaining["refusal"]) != 0 {
 		return nil, false
 	}
 	return parts, true

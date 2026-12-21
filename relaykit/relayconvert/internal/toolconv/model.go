@@ -81,6 +81,8 @@ type Choice struct {
 	Mode                   ChoiceMode
 	Kind                   Kind
 	Name                   string
+	Namespace              string
+	OriginalName           string
 	AllowedNames           []string
 	NativeType             string
 	DisableParallelToolUse *bool

@@ -27,7 +27,7 @@ func (s *Stream) remember(p part) {
 		}
 		return
 	}
-	if p.kind == "text" || p.kind == "thinking" {
+	if p.kind == "text" || p.kind == "thinking" || p.kind == "refusal" {
 		if n > 0 && s.native.parts[n-1].kind == p.kind && s.native.parts[n-1].index == p.index && s.native.parts[n-1].signature == "" {
 			s.native.parts[n-1].text += p.text
 			s.native.parts[n-1].signature = p.signature
@@ -50,6 +50,9 @@ func (s *Stream) token(info convmeta.Meta) string {
 		if p.kind == "call" {
 			p.args = arguments(p.text)
 			p.text = ""
+		}
+		if p.kind == "refusal" && s.To != Chat {
+			p.kind = "text"
 		}
 		visible.add(p)
 	}
@@ -87,12 +90,16 @@ func (s *Stream) writeClaude(info convmeta.Meta, e event) []any {
 			out = append(out, &dto.ClaudeResponse{Type: "content_block_start", Index: &i, ContentBlock: &b})
 			out = append(out, s.closeBlock()...)
 		}
-	case "text", "thinking":
-		if e.kind != s.active {
+	case "text", "thinking", "refusal":
+		blockKind := e.kind
+		if blockKind == "refusal" {
+			blockKind = "text"
+		}
+		if blockKind != s.active {
 			out = append(out, s.closeBlock()...)
-			s.active = e.kind
-			b := &dto.ClaudeMediaMessage{Type: e.kind}
-			if e.kind == "thinking" {
+			s.active = blockKind
+			b := &dto.ClaudeMediaMessage{Type: blockKind}
+			if blockKind == "thinking" {
 				b.Thinking = new(string)
 			} else {
 				b.Text = new(string)
@@ -100,8 +107,8 @@ func (s *Stream) writeClaude(info convmeta.Meta, e event) []any {
 			i := s.block
 			out = append(out, &dto.ClaudeResponse{Type: "content_block_start", Index: &i, ContentBlock: b})
 		}
-		d := &dto.ClaudeMediaMessage{Type: e.kind + "_delta"}
-		if e.kind == "thinking" {
+		d := &dto.ClaudeMediaMessage{Type: blockKind + "_delta"}
+		if blockKind == "thinking" {
 			d.Thinking = &e.text
 		} else {
 			d.Text = &e.text
@@ -156,8 +163,12 @@ func (s *Stream) write(info convmeta.Meta, e event) ([]any, error) {
 	case Gemini:
 		c := candidate{index: e.choice}
 		switch e.kind {
-		case "text", "thinking", "call", "media":
-			c.add(e.part)
+		case "text", "thinking", "call", "media", "refusal":
+			p := e.part
+			if p.kind == "refusal" {
+				p.kind = "text"
+			}
+			c.add(p)
 		case "finish":
 			c.finish = e.text
 		default:
@@ -182,6 +193,8 @@ func (s *Stream) write(info convmeta.Meta, e event) ([]any, error) {
 			d.Role = "assistant"
 		case "text":
 			d.Content = &e.text
+		case "refusal":
+			d.Refusal = &e.text
 		case "annotations":
 			d.Annotations = []byte(e.text)
 		case "thinking":
@@ -221,6 +234,7 @@ func (s *Stream) Chunk(info convmeta.Meta, v any, u *dto.Usage) ([]any, *dto.Usa
 	if s.tail != nil && s.usage != nil {
 		e := *s.tail
 		s.tail = nil
+		s.native = s.histories[e.choice]
 		return s.writeClaude(info, e), s.usage, nil
 	}
 	if s.finished && s.From != Gemini && s.From != Chat {
@@ -248,7 +262,7 @@ func (s *Stream) Chunk(info convmeta.Meta, v any, u *dto.Usage) ([]any, *dto.Usa
 		s.native = s.histories[e.choice]
 		if s.From == Responses {
 			switch e.kind {
-			case "text", "thinking":
+			case "text", "thinking", "refusal":
 				s.usageText.WriteString(e.text)
 			case "call":
 				if s.calls[[2]int{e.choice, e.index}] == nil {
@@ -283,36 +297,11 @@ func (s *Stream) Chunk(info convmeta.Meta, v any, u *dto.Usage) ([]any, *dto.Usa
 			s.histories[e.choice] = s.native
 		}
 		if e.kind == "finish" {
-			for _, key := range s.order {
-				if key[0] != e.choice {
-					continue
-				}
-				c := s.calls[key]
-				p := c.part
-				p.text = c.arguments.String()
-				if p.text == "" {
-					p.text = "{}"
-				}
-				if convmeta.OptionsOf(info).TurnKey != nil {
-					s.remember(p)
-				}
-				if s.To != Gemini && s.To != Claude {
-					continue
-				}
-				if strings.TrimSpace(p.name) == "" {
-					return nil, s.usage, errors.New("missing function name")
-				}
-				var args map[string]any
-				if kitutil.UnmarshalJsonStr(p.text, &args) != nil || args == nil {
-					return nil, s.usage, errors.New("invalid tool arguments")
-				}
-				p.args = args
-				frames, err := s.write(info, event{part: p, choice: e.choice})
-				if err != nil {
-					return nil, s.usage, err
-				}
-				out = append(out, frames...)
+			frames, err := s.flushCalls(info, e.choice)
+			if err != nil {
+				return nil, s.usage, err
 			}
+			out = append(out, frames...)
 			s.finished = true
 			s.completed[e.choice] = true
 			s.histories[e.choice] = s.native
@@ -329,23 +318,80 @@ func (s *Stream) Chunk(info convmeta.Meta, v any, u *dto.Usage) ([]any, *dto.Usa
 	}
 	return out, s.usage, nil
 }
+func (s *Stream) flushCalls(info convmeta.Meta, choice int) ([]any, error) {
+	var out []any
+	for _, key := range s.order {
+		if key[0] != choice {
+			continue
+		}
+		c := s.calls[key]
+		p := c.part
+		p.text = c.arguments.String()
+		if p.text == "" {
+			p.text = "{}"
+		}
+		if convmeta.OptionsOf(info).TurnKey != nil {
+			s.remember(p)
+		}
+		if s.To != Gemini && s.To != Claude {
+			continue
+		}
+		if strings.TrimSpace(p.name) == "" {
+			return nil, errors.New("missing function name")
+		}
+		var args map[string]any
+		if kitutil.UnmarshalJsonStr(p.text, &args) != nil || args == nil {
+			return nil, errors.New("invalid tool arguments")
+		}
+		p.args = args
+		frames, err := s.write(info, event{part: p, choice: choice})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, frames...)
+	}
+	return out, nil
+}
 func (s *Stream) Finalize(info convmeta.Meta) ([]any, *dto.Usage, error) {
 	if s.closed {
 		return nil, s.usage, nil
 	}
 	s.closed = true
+	if s.From == Gemini && s.partial != nil {
+		if err := s.partial.IncompleteToolError(); err != nil {
+			return nil, s.usage, err
+		}
+	}
 	s.native = s.histories[0]
 	if s.tail != nil {
 		return s.writeClaude(info, *s.tail), s.usage, nil
 	}
 	var out []any
-	if !s.finished && s.To == Claude && s.started {
+	if !s.finished && s.To == Claude && (s.started || len(s.order) > 0) {
 		if info != nil {
 			if meta := info.EnsureClaudeConvertInfo(); meta != nil && meta.Usage != nil {
 				s.usage = meta.Usage
 			}
 		}
-		return s.writeClaude(info, event{part: part{kind: "finish", text: "stop"}}), s.usage, nil
+		frames, err := s.flushCalls(info, 0)
+		if err != nil {
+			return nil, s.usage, err
+		}
+		out = append(out, frames...)
+		out = append(out, s.writeClaude(info, event{part: part{kind: "finish", text: "stop"}})...)
+		return out, s.usage, nil
+	}
+	if !s.finished && s.To == Gemini && len(s.order) > 0 {
+		frames, err := s.flushCalls(info, 0)
+		if err != nil {
+			return nil, s.usage, err
+		}
+		out = append(out, frames...)
+		finishFrames, err := s.write(info, event{part: part{kind: "finish", text: "stop"}})
+		if err != nil {
+			return nil, s.usage, err
+		}
+		return append(out, finishFrames...), s.usage, nil
 	}
 	if !s.finished && s.To == Chat && s.From == Gemini {
 		frames, err := s.write(info, event{part: part{kind: "finish", text: "stop"}})

@@ -487,10 +487,20 @@ func responsesImagePartToChatImageURL(part map[string]any) any {
 		if url, ok := imageURL.(string); ok {
 			return map[string]any{"url": url}
 		}
+		if m, ok := imageURL.(map[string]any); ok {
+			out := make(map[string]any, len(m))
+			for k, v := range m {
+				if k == "detail" {
+					continue
+				}
+				out[k] = v
+			}
+			return out
+		}
 		return imageURL
 	}
 	imageURL := map[string]any{}
-	for _, key := range []string{"url", "file_id", "detail"} {
+	for _, key := range []string{"url", "file_id"} {
 		if value, ok := part[key]; ok {
 			imageURL[key] = value
 		}

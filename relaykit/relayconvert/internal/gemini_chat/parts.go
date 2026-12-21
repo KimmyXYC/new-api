@@ -10,6 +10,15 @@ func (s *GeminiToChatStreamState) CompleteParts(response *dto.GeminiChatResponse
 	return s.preparePartialFunctionCalls(response)
 }
 
+// IncompleteToolError reports a Gemini partial function call whose stream ended
+// before willContinue cleared.
+func (s *GeminiToChatStreamState) IncompleteToolError() error {
+	if s == nil {
+		return nil
+	}
+	return s.incompletePartialToolError()
+}
+
 func MediaContent(inline *dto.GeminiInlineData, file *dto.GeminiFileData) (dto.MediaContent, string) {
 	return geminiMediaToChatContent(inline, file)
 }
