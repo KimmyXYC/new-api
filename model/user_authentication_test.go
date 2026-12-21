@@ -88,6 +88,18 @@ func TestHardDeleteUserPublishesTombstoneAndPurgesAuthenticationData(t *testing.
 		TelegramId: "hard-delete-success-telegram",
 	}
 	require.NoError(t, DB.Create(&user).Error)
+	var keys [6][]byte
+	var failures [6]error
+	var wg sync.WaitGroup
+	for i := range keys {
+		wg.Go(func() { keys[i], failures[i] = RelayTurnSigningKey(user.Id) })
+	}
+	wg.Wait()
+	for i, key := range keys {
+		require.NoError(t, failures[i])
+		require.Len(t, key, 32)
+		assert.Equal(t, keys[0], key)
+	}
 	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
 		return ClaimExternalIdentityWithTx(tx, ExternalIdentityProviderTelegram, user.TelegramId, user.Id)
 	}))
@@ -124,6 +136,7 @@ func TestHardDeleteUserPublishesTombstoneAndPurgesAuthenticationData(t *testing.
 		&TwoFABackupCode{},
 		&PasskeyCredential{},
 		&UserOAuthBinding{},
+		&RelayTurnKey{},
 		&UserSession{},
 		&AuthFlow{},
 		&ExternalIdentityClaim{},

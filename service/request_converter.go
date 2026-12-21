@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
@@ -12,6 +13,7 @@ import (
 )
 
 func init() {
+	relaycommon.RelayTurnSigningKey = model.RelayTurnSigningKey
 	relayconvert.SetMediaResolver(relayconvert.MediaResolver{
 		// relayconvert is gin-free; recover the gin context when the caller
 		// passed one so file caching/cleanup keeps working.

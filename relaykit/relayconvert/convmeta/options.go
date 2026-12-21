@@ -7,8 +7,10 @@ import "github.com/QuantumNous/new-api/relaykit/types"
 // Meta (see relaycommon.RelayInfo.ConvOptions); relaykit users fill it
 // directly. Zero value = every adaptation disabled, no defaults applied.
 type Options struct {
-	Claude ClaudeOptions
-	Gemini GeminiOptions
+	// TurnKey returns a user-scoped signing subkey. Nil disables assistant turn recovery.
+	TurnKey func() ([]byte, error) `json:"-"`
+	Claude  ClaudeOptions
+	Gemini  GeminiOptions
 
 	// ToolLossPolicy controls whether a cross-protocol conversion may omit or
 	// approximate built-in-tool semantics. The zero value uses the allow

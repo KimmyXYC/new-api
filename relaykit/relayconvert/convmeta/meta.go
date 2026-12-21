@@ -71,6 +71,7 @@ type ClaudeConvertInfo struct {
 	MessageModel     string
 	MessageStarted   bool
 	HasToolUse       bool
+	TranslationState any `json:"-"`
 	LastMessagesType string
 	Index            int
 	Usage            *dto.Usage

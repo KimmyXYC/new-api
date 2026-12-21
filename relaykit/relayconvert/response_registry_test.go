@@ -14,12 +14,11 @@ import (
 
 func TestLookupBuiltinResponseConverters(t *testing.T) {
 	tests := []struct {
-		lookupID       string
-		id             string
-		from           types.RelayFormat
-		to             types.RelayFormat
-		quality        ResponseConverterQuality
-		stepConverters []string
+		lookupID string
+		id       string
+		from     types.RelayFormat
+		to       types.RelayFormat
+		quality  ResponseConverterQuality
 	}{
 		{lookupID: ResponseConverterOAIChatToOAIResponses, id: ConverterOpenAIChatToOpenAIResponses, from: types.RelayFormatOpenAI, to: types.RelayFormatOpenAIResponses, quality: ResponseConverterQualityGood},
 		{lookupID: ResponseConverterOAIResponsesToOAIChat, id: ConverterOpenAIResponsesToOpenAIChat, from: types.RelayFormatOpenAIResponses, to: types.RelayFormatOpenAI, quality: ResponseConverterQualityGood},
@@ -33,10 +32,6 @@ func TestLookupBuiltinResponseConverters(t *testing.T) {
 			from:     types.RelayFormatClaude,
 			to:       types.RelayFormatGemini,
 			quality:  ResponseConverterQualityDiscouraged,
-			stepConverters: []string{
-				ConverterClaudeMessagesToOpenAIChat,
-				ConverterOpenAIChatToGeminiContent,
-			},
 		},
 		{
 			lookupID: responseConverterClaudeToResponses,
@@ -44,10 +39,6 @@ func TestLookupBuiltinResponseConverters(t *testing.T) {
 			from:     types.RelayFormatClaude,
 			to:       types.RelayFormatOpenAIResponses,
 			quality:  ResponseConverterQualityFair,
-			stepConverters: []string{
-				ConverterClaudeMessagesToOpenAIChat,
-				ConverterOpenAIChatToOpenAIResponses,
-			},
 		},
 		{
 			lookupID: responseConverterGeminiToClaude,
@@ -55,10 +46,6 @@ func TestLookupBuiltinResponseConverters(t *testing.T) {
 			from:     types.RelayFormatGemini,
 			to:       types.RelayFormatClaude,
 			quality:  ResponseConverterQualityDiscouraged,
-			stepConverters: []string{
-				ConverterGeminiContentToOpenAIChat,
-				ConverterOpenAIChatToClaudeMessages,
-			},
 		},
 		{
 			lookupID: responseConverterGeminiToResponses,
@@ -66,10 +53,6 @@ func TestLookupBuiltinResponseConverters(t *testing.T) {
 			from:     types.RelayFormatGemini,
 			to:       types.RelayFormatOpenAIResponses,
 			quality:  ResponseConverterQualityFair,
-			stepConverters: []string{
-				ConverterGeminiContentToOpenAIChat,
-				ConverterOpenAIChatToOpenAIResponses,
-			},
 		},
 		{
 			lookupID: responseConverterResponsesToClaude,
@@ -84,10 +67,6 @@ func TestLookupBuiltinResponseConverters(t *testing.T) {
 			from:     types.RelayFormatOpenAIResponses,
 			to:       types.RelayFormatGemini,
 			quality:  ResponseConverterQualityFair,
-			stepConverters: []string{
-				ConverterOpenAIResponsesToOpenAIChat,
-				ConverterOpenAIChatToGeminiContent,
-			},
 		},
 	}
 
@@ -99,12 +78,8 @@ func TestLookupBuiltinResponseConverters(t *testing.T) {
 			assert.Equal(t, tt.from, spec.From)
 			assert.Equal(t, tt.to, spec.To)
 			assert.Equal(t, tt.quality, spec.Quality)
-			assert.Equal(t, tt.stepConverters, spec.StepConverters)
-			if len(tt.stepConverters) == 0 {
-				assert.NotNil(t, spec.Convert)
-			} else {
-				assert.Nil(t, spec.Convert)
-			}
+			assert.Empty(t, spec.StepConverters)
+			assert.NotNil(t, spec.Convert)
 		})
 	}
 
@@ -191,7 +166,7 @@ func TestConvertResponseDirectConverters(t *testing.T) {
 	require.NotNil(t, geminiValue.UsageMetadata.BillingUsage.OpenAIUsage)
 }
 
-func TestConvertResponseDirectAndMultiHopConverters(t *testing.T) {
+func TestConvertResponseResponsesDirectConverters(t *testing.T) {
 	responses := textRegistryResponsesResponse()
 
 	toClaude, err := ConvertResponse(nil, &convmeta.Values{}, types.RelayFormatClaude, responses)
@@ -215,8 +190,7 @@ func TestConvertResponseDirectAndMultiHopConverters(t *testing.T) {
 	assert.Equal(t, ConverterOpenAIResponsesToGemini, toGemini.Converter)
 	assert.Equal(t, ResponseConverterQualityFair, toGemini.Quality)
 	assert.Equal(t, []ResponseStep{
-		{Converter: ConverterOpenAIResponsesToOpenAIChat, From: types.RelayFormatOpenAIResponses, To: types.RelayFormatOpenAI},
-		{Converter: ConverterOpenAIChatToGeminiContent, From: types.RelayFormatOpenAI, To: types.RelayFormatGemini},
+		{Converter: ConverterOpenAIResponsesToGemini, From: types.RelayFormatOpenAIResponses, To: types.RelayFormatGemini},
 	}, toGemini.Steps)
 	require.IsType(t, &dto.GeminiChatResponse{}, toGemini.Value)
 	geminiValue := toGemini.Value.(*dto.GeminiChatResponse)
@@ -282,15 +256,14 @@ func TestConvertResponsePreservesInterleavedResponsesBlocksForClaude(t *testing.
 	assert.Equal(t, "What would you like me to build?", claudeResponse.Content[3].GetText())
 }
 
-func TestConvertResponseByIDExecutesMultiHopAndChecksSource(t *testing.T) {
+func TestConvertResponseByIDExecutesDirectRouteAndChecksSource(t *testing.T) {
 	responses := textRegistryResponsesResponse()
 
 	result, err := ConvertResponseByID(nil, nil, responseConverterResponsesToGemini, responses)
 	require.NoError(t, err)
 	assert.Equal(t, ConverterOpenAIResponsesToGemini, result.Converter)
 	assert.Equal(t, []ResponseStep{
-		{Converter: ConverterOpenAIResponsesToOpenAIChat, From: types.RelayFormatOpenAIResponses, To: types.RelayFormatOpenAI},
-		{Converter: ConverterOpenAIChatToGeminiContent, From: types.RelayFormatOpenAI, To: types.RelayFormatGemini},
+		{Converter: ConverterOpenAIResponsesToGemini, From: types.RelayFormatOpenAIResponses, To: types.RelayFormatGemini},
 	}, result.Steps)
 
 	_, err = ConvertResponseByID(nil, nil, responseConverterResponsesToGemini, textRegistryChatResponse())

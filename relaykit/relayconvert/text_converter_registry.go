@@ -253,7 +253,7 @@ var builtinTextConverters = []TextConverterSpec{
 
 func init() {
 	for _, spec := range builtinTextConverters {
-		registerBuiltinTextConverter(spec)
+		registerBuiltinTextConverter(composeText(spec))
 	}
 }
 
