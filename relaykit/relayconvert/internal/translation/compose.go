@@ -2,6 +2,7 @@ package translation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -29,8 +30,12 @@ func (r request) render(ctx context.Context, info convmeta.Meta, target types.Re
 			g.TopK = &k
 		}
 		if len(r.schema) > 0 {
+			model := convmeta.UpstreamModelName(info)
+			if model == "" {
+				model = r.model
+			}
 			g.ResponseMimeType = "application/json"
-			gemini.ApplyResponseSchema(ctx, &g, r.schema, "output_config.format.schema", opts.Gemini.SupportsJSONSchemaModel(r.model))
+			gemini.ApplyResponseSchema(ctx, &g, raw(map[string]json.RawMessage{"schema": r.schema}), "output_config.format.schema", opts.Gemini.SupportsJSONSchemaModel(model))
 		}
 		if !r.intent.IsEmpty() {
 			rendered, err := reasoning.RenderGemini(convmeta.UpstreamModelName(info), r.intent, r.limit, opts.Gemini.ThinkingAdapterBudgetTokensPercentage)

@@ -87,13 +87,18 @@ func cleanGeminiFunctionParametersWithDepth(params interface{}, depth int) inter
 
 		normalizeGeminiSchemaTypeAndNullable(cleanedMap)
 		sanitizeGeminiEnum(cleanedMap)
+		sanitizeGeminiFormat(cleanedMap)
 
 		if props, ok := cleanedMap["properties"].(map[string]interface{}); ok && props != nil {
-			cleanedProps := make(map[string]interface{})
+			cleanedProps := make(map[string]interface{}, len(props))
 			for propName, propValue := range props {
 				cleanedProps[propName] = cleanGeminiFunctionParametersWithDepth(propValue, depth+1)
 			}
-			cleanedMap["properties"] = cleanedProps
+			if len(cleanedProps) == 0 && depth > 0 {
+				delete(cleanedMap, "properties")
+			} else {
+				cleanedMap["properties"] = cleanedProps
+			}
 		}
 
 		if items, ok := cleanedMap["items"].(map[string]interface{}); ok && items != nil {
@@ -104,12 +109,10 @@ func cleanGeminiFunctionParametersWithDepth(params interface{}, depth int) inter
 		}
 
 		if nested, ok := cleanedMap["anyOf"].([]interface{}); ok && nested != nil {
-			cleanedNested := make([]interface{}, len(nested))
-			for i, item := range nested {
-				cleanedNested[i] = cleanGeminiFunctionParametersWithDepth(item, depth+1)
-			}
-			cleanedMap["anyOf"] = cleanedNested
+			cleanGeminiAnyOf(cleanedMap, nested, depth)
 		}
+
+		ensureGeminiSchemaConstraints(cleanedMap)
 
 		return cleanedMap
 	case []interface{}:
@@ -134,9 +137,11 @@ func cleanGeminiFunctionParametersShallow(params interface{}) interface{} {
 		}
 		normalizeGeminiSchemaTypeAndNullable(cleanedMap)
 		sanitizeGeminiEnum(cleanedMap)
+		sanitizeGeminiFormat(cleanedMap)
 		delete(cleanedMap, "properties")
 		delete(cleanedMap, "items")
 		delete(cleanedMap, "anyOf")
+		ensureGeminiSchemaConstraints(cleanedMap)
 		return cleanedMap
 	case []interface{}:
 		return []interface{}{}
@@ -146,18 +151,23 @@ func cleanGeminiFunctionParametersShallow(params interface{}) interface{} {
 }
 
 // sanitizeGeminiEnum keeps the enum constraint only when every element is a
-// string, the only form Gemini's legacy Schema accepts. Any other shape is
-// dropped (e.g. boolean or number elements, which valid JSON Schema allows but
-// Gemini rejects with a 400). This widens the value domain for that schema, a
-// deliberate lossy relaxation: the declared type is preserved, string enums
+// string and the schema type is STRING (or untyped, which defaults to STRING),
+// the only form Gemini's legacy Schema accepts. Any other shape is dropped
+// (e.g. empty enums, boolean or number elements, which valid JSON Schema allows
+// but Gemini rejects with a 400). This widens the value domain for that schema,
+// a deliberate lossy relaxation: the declared type is preserved, string enums
 // pass through untouched.
 func sanitizeGeminiEnum(schema map[string]interface{}) {
 	raw, exists := schema["enum"]
 	if !exists {
 		return
 	}
+	if typeName, ok := schema["type"].(string); ok && typeName != "" && typeName != "STRING" {
+		delete(schema, "enum")
+		return
+	}
 	values, ok := raw.([]interface{})
-	if !ok {
+	if !ok || len(values) == 0 {
 		delete(schema, "enum")
 		return
 	}
@@ -165,6 +175,104 @@ func sanitizeGeminiEnum(schema map[string]interface{}) {
 		if _, isString := value.(string); !isString {
 			delete(schema, "enum")
 			return
+		}
+	}
+}
+
+func isValidGeminiOpenAPIFormat(typeName string, format string) bool {
+	switch strings.ToUpper(strings.TrimSpace(typeName)) {
+	case "STRING":
+		return format == "enum" || format == "date-time"
+	case "INTEGER":
+		return format == "int32" || format == "int64"
+	case "NUMBER":
+		return format == "float" || format == "double"
+	default:
+		return false
+	}
+}
+
+func sanitizeGeminiFormat(schema map[string]interface{}) {
+	raw, exists := schema["format"]
+	if !exists {
+		return
+	}
+	format, ok := raw.(string)
+	typeName, _ := schema["type"].(string)
+	if !ok || !isValidGeminiOpenAPIFormat(typeName, format) {
+		delete(schema, "format")
+	}
+}
+
+func isPureNullGeminiBranch(item any) bool {
+	m, ok := item.(map[string]any)
+	if !ok {
+		return false
+	}
+	if _, hasType := m["type"]; hasType {
+		return false
+	}
+	if _, hasAnyOf := m["anyOf"]; hasAnyOf {
+		return false
+	}
+	nullable, _ := m["nullable"].(bool)
+	return nullable
+}
+
+func cleanGeminiAnyOf(cleanedMap map[string]any, nested []any, depth int) {
+	hasNull := false
+	nonNull := make([]any, 0, len(nested))
+	for _, item := range nested {
+		if rawMap, ok := item.(map[string]any); ok {
+			if rawType, ok := rawMap["type"].(string); ok && strings.EqualFold(strings.TrimSpace(rawType), "null") {
+				hasNull = true
+				continue
+			}
+		}
+		cleaned := cleanGeminiFunctionParametersWithDepth(item, depth+1)
+		if isPureNullGeminiBranch(cleaned) {
+			hasNull = true
+			continue
+		}
+		nonNull = append(nonNull, cleaned)
+	}
+	if hasNull {
+		cleanedMap["nullable"] = true
+	}
+	switch len(nonNull) {
+	case 0:
+		delete(cleanedMap, "anyOf")
+	case 1:
+		if single, ok := nonNull[0].(map[string]any); ok && hasNull {
+			delete(cleanedMap, "anyOf")
+			for key, val := range single {
+				cleanedMap[key] = val
+			}
+			cleanedMap["nullable"] = true
+			return
+		}
+		cleanedMap["anyOf"] = nonNull
+	default:
+		cleanedMap["anyOf"] = nonNull
+	}
+}
+
+func ensureGeminiSchemaConstraints(schema map[string]any) {
+	if _, hasAnyOf := schema["anyOf"]; !hasAnyOf {
+		if _, hasType := schema["type"]; !hasType {
+			switch {
+			case schema["properties"] != nil:
+				schema["type"] = "OBJECT"
+			case schema["items"] != nil:
+				schema["type"] = "ARRAY"
+			default:
+				schema["type"] = "STRING"
+			}
+		}
+	}
+	if schema["type"] == "ARRAY" {
+		if _, hasItems := schema["items"]; !hasItems {
+			schema["items"] = map[string]any{"type": "STRING"}
 		}
 	}
 }
@@ -329,20 +437,47 @@ func collectSchemaMisfits(schema any, depth int, found map[string]struct{}) {
 		}
 		return
 	}
+	var normalizedType string
+	hasType := false
+	hasAnyOf := false
 	for key, item := range value {
 		if _, allowed := geminiOpenAPISchemaAllowedFields[key]; !allowed {
-			if key != "additionalProperties" && key != "$schema" {
-				found[key] = struct{}{}
+			if key == "$schema" {
+				continue
 			}
+			if key == "additionalProperties" {
+				if _, isBool := item.(bool); isBool {
+					continue
+				}
+			}
+			found[key] = struct{}{}
 			continue
 		}
 		switch key {
 		case "type":
-			if _, isArray := item.([]any); isArray {
+			hasType = true
+			switch typed := item.(type) {
+			case []any:
 				found["type arrays"] = struct{}{}
+			case string:
+				t := strings.ToLower(strings.TrimSpace(typed))
+				normalizedType = t
+				switch t {
+				case "object", "array", "string", "integer", "number", "boolean":
+				case "null":
+					found["null type"] = struct{}{}
+				default:
+					found["unsupported type"] = struct{}{}
+				}
+			default:
+				found["unsupported type"] = struct{}{}
 			}
 		case "enum":
-			values, _ := item.([]any)
+			values, isArray := item.([]any)
+			if !isArray || len(values) == 0 {
+				found["empty enum"] = struct{}{}
+				continue
+			}
 			if slices.ContainsFunc(values, func(value any) bool {
 				_, isString := value.(string)
 				return !isString
@@ -351,6 +486,9 @@ func collectSchemaMisfits(schema any, depth int, found map[string]struct{}) {
 			}
 		case "properties":
 			properties, _ := item.(map[string]any)
+			if depth > 0 && len(properties) == 0 {
+				found["empty object properties"] = struct{}{}
+			}
 			for _, property := range properties {
 				collectSchemaMisfits(property, depth+1, found)
 			}
@@ -365,11 +503,33 @@ func collectSchemaMisfits(schema any, depth int, found map[string]struct{}) {
 				collectSchemaMisfits(entry, depth+1, found)
 			}
 		case "anyOf":
-			variants, _ := item.([]any)
+			hasAnyOf = true
+			variants, isArray := item.([]any)
+			if !isArray || len(variants) == 0 {
+				found["empty anyOf"] = struct{}{}
+				continue
+			}
 			for _, variant := range variants {
 				collectSchemaMisfits(variant, depth+1, found)
 			}
 		}
+	}
+	if !hasType && !hasAnyOf {
+		found["missing type"] = struct{}{}
+	}
+	if normalizedType == "array" {
+		if items, exists := value["items"]; !exists || items == nil {
+			found["array without items"] = struct{}{}
+		}
+	}
+	if rawFormat, exists := value["format"]; exists {
+		format, isString := rawFormat.(string)
+		if !isString || !isValidGeminiOpenAPIFormat(normalizedType, format) {
+			found["unsupported format"] = struct{}{}
+		}
+	}
+	if _, hasEnum := value["enum"]; hasEnum && normalizedType != "" && normalizedType != "string" {
+		found["non-string enum type"] = struct{}{}
 	}
 }
 

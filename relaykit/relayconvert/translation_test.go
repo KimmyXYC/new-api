@@ -451,3 +451,156 @@ func TestTranslationEdgeCasesAndBillingProvenance(t *testing.T) {
 		assert.Equal(t, 2, u.BillingUsage.ClaudeUsage.ServerToolUse.WebSearchRequests)
 	})
 }
+
+func TestGeminiToolAndResponseSchemaCompatibility(t *testing.T) {
+	jsonSchemaInfo := func(enabled bool) *convmeta.Values {
+		return &convmeta.Values{
+			ChannelMetaAttached: true,
+			UpstreamModelName:   "gemini-test",
+			Options: &convmeta.Options{
+				Gemini: convmeta.GeminiOptions{
+					SupportsJSONSchema: func(string) bool { return enabled },
+				},
+			},
+		}
+	}
+
+	convertTool := func(t *testing.T, enabled bool, paramsJSON string) (map[string]any, []types.ConversionDiagnostic) {
+		t.Helper()
+		req := &dto.GeneralOpenAIRequest{
+			Model:    "gemini-test",
+			Messages: []dto.Message{{Role: "user", Content: "hi"}},
+			Tools: []dto.ToolCallRequest{{
+				Type: "function",
+				Function: dto.FunctionRequest{
+					Name:       "task",
+					Parameters: []byte(paramsJSON),
+				},
+			}},
+		}
+		res, err := ConvertRequest(nil, jsonSchemaInfo(enabled), types.RelayFormatGemini, req)
+		require.NoError(t, err)
+		geminiReq := res.Value.(*dto.GeminiChatRequest)
+		var groups []struct {
+			FunctionDeclarations []map[string]any `json:"functionDeclarations"`
+		}
+		require.NoError(t, kitutil.Unmarshal(geminiReq.Tools, &groups))
+		require.Len(t, groups, 1)
+		require.Len(t, groups[0].FunctionDeclarations, 1)
+		return groups[0].FunctionDeclarations[0], res.Diagnostics
+	}
+
+	const taskSchema = `{
+		"type":"object",
+		"properties":{
+			"tasks":{
+				"type":"array",
+				"items":{
+					"type":"object",
+					"properties":{
+						"outputSchema":{"anyOf":[{"type":"object"},{"type":"boolean"},{"type":"string"},{"type":"null"}]}
+					}
+				}
+			}
+		},
+		"additionalProperties":false
+	}`
+
+	t.Run("routes OpenAPI-incompatible schemas to parametersJsonSchema when supported", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			schema string
+		}{
+			{name: "anyOf with null branch", schema: taskSchema},
+			{name: "untyped property schema", schema: `{"type":"object","properties":{"payload":{"description":"anything"}}}`},
+			{name: "empty property schema", schema: `{"type":"object","properties":{"payload":{}}}`},
+			{name: "array without items", schema: `{"type":"object","properties":{"tags":{"type":"array"}}}`},
+			{name: "nested empty object properties", schema: `{"type":"object","properties":{"meta":{"type":"object","properties":{}}}}`},
+			{name: "schema-valued additionalProperties", schema: `{"type":"object","properties":{"labels":{"type":"object","additionalProperties":{"type":"string"}}}}`},
+			{name: "unsupported OpenAPI string format", schema: `{"type":"object","properties":{"homepage":{"type":"string","format":"uri"}}}`},
+			{name: "empty enum", schema: `{"type":"object","properties":{"mode":{"type":"string","enum":[]}}}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				decl, diags := convertTool(t, true, tc.schema)
+				assert.Empty(t, diags)
+				assert.NotContains(t, decl, "parameters")
+				raw, err := kitutil.Marshal(decl["parametersJsonSchema"])
+				require.NoError(t, err)
+				assert.JSONEq(t, tc.schema, string(raw))
+			})
+		}
+	})
+
+	t.Run("keeps OpenAPI-compatible strict schema on parameters", func(t *testing.T) {
+		decl, diags := convertTool(t, true, `{"type":"object","properties":{"city":{"type":"string","format":"date-time"}},"required":["city"],"additionalProperties":false}`)
+		assert.Empty(t, diags)
+		assert.NotContains(t, decl, "parametersJsonSchema")
+		assert.Contains(t, decl, "parameters")
+	})
+
+	t.Run("fallback parameters cleaning eliminates typeless null branches and invalid fields", func(t *testing.T) {
+		decl, diags := convertTool(t, false, taskSchema)
+		assert.NotEmpty(t, diags)
+		assert.NotContains(t, decl, "parametersJsonSchema")
+		params := decl["parameters"].(map[string]any)
+		tasks := params["properties"].(map[string]any)["tasks"].(map[string]any)
+		outputSchema := tasks["items"].(map[string]any)["properties"].(map[string]any)["outputSchema"].(map[string]any)
+		assert.Equal(t, true, outputSchema["nullable"])
+		branches := outputSchema["anyOf"].([]any)
+		require.Len(t, branches, 3)
+		for _, branch := range branches {
+			m := branch.(map[string]any)
+			assert.NotEmpty(t, m["type"])
+		}
+
+		// Single-type nullable anyOf collapses to a nullable typed schema.
+		decl2, _ := convertTool(t, false, `{"type":"object","properties":{
+			"opt":{"description":"optional text","anyOf":[{"type":"string"},{"type":"null"}]},
+			"raw":{},
+			"nullOnly":{"type":"null"},
+			"list":{"type":"array"},
+			"emptyObj":{"type":"object","properties":{}},
+			"url":{"type":"string","format":"uri"}
+		}}`)
+		props := decl2["parameters"].(map[string]any)["properties"].(map[string]any)
+
+		opt := props["opt"].(map[string]any)
+		assert.Equal(t, "STRING", opt["type"])
+		assert.Equal(t, true, opt["nullable"])
+		assert.Equal(t, "optional text", opt["description"])
+		assert.NotContains(t, opt, "anyOf")
+
+		assert.Equal(t, "STRING", props["raw"].(map[string]any)["type"])
+		nullOnly := props["nullOnly"].(map[string]any)
+		assert.Equal(t, "STRING", nullOnly["type"])
+		assert.Equal(t, true, nullOnly["nullable"])
+
+		list := props["list"].(map[string]any)
+		assert.Equal(t, "ARRAY", list["type"])
+		assert.Equal(t, "STRING", list["items"].(map[string]any)["type"])
+
+		emptyObj := props["emptyObj"].(map[string]any)
+		assert.Equal(t, "OBJECT", emptyObj["type"])
+		assert.NotContains(t, emptyObj, "properties")
+
+		urlProp := props["url"].(map[string]any)
+		assert.Equal(t, "STRING", urlProp["type"])
+		assert.NotContains(t, urlProp, "format")
+	})
+
+	t.Run("claude output_config schema forwards to gemini responseSchema or responseJsonSchema", func(t *testing.T) {
+		claudeReq := &dto.ClaudeRequest{
+			Model:        "gemini-test",
+			MaxTokens:    kitutil.GetPointer(uint(100)),
+			Messages:     []dto.ClaudeMessage{{Role: "user", Content: "hi"}},
+			OutputConfig: []byte(`{"format":{"type":"json_schema","schema":{"type":"object","properties":{"value":{"anyOf":[{"type":"string"},{"type":"null"}]}}}}}`),
+		}
+		res, err := ConvertRequest(nil, jsonSchemaInfo(true), types.RelayFormatGemini, claudeReq)
+		require.NoError(t, err)
+		g := res.Value.(*dto.GeminiChatRequest).GenerationConfig
+		assert.Equal(t, "application/json", g.ResponseMimeType)
+		assert.JSONEq(t, `{"type":"object","properties":{"value":{"anyOf":[{"type":"string"},{"type":"null"}]}}}`, string(g.ResponseJsonSchema))
+		assert.Nil(t, g.ResponseSchema)
+	})
+}
