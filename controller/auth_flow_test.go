@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/gin-gonic/gin"
@@ -1165,4 +1166,179 @@ func TestOAuthRegistrationPersistsInviter(t *testing.T) {
 			assert.Equal(t, tc.want, stored.InviterId, "login must not reassign the inviter")
 		})
 	}
+}
+
+func TestCustomOAuthRegistrationDefaults(t *testing.T) {
+	setupSecurityEnrollmentTest(t)
+	db := model.DB
+	require.NoError(t, db.AutoMigrate(&model.SubscriptionPlan{}, &model.UserSubscription{}))
+	conn, err := db.DB()
+	require.NoError(t, err)
+	conn.SetMaxOpenConns(1)
+	oldRegister, oldQuota := common.RegisterEnabled, common.QuotaForNewUser
+	common.RegisterEnabled, common.QuotaForNewUser = true, 0
+	t.Cleanup(func() { common.RegisterEnabled, common.QuotaForNewUser = oldRegister, oldQuota })
+	oldGroups := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldGroups)) })
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":1,"pro":1}`))
+	plans := []model.SubscriptionPlan{
+		{Title: "Basic"},
+		{Title: "Gift", UpgradeGroup: "pro"},
+		{Title: "Same", UpgradeGroup: "vip"},
+		{Title: "Stale", UpgradeGroup: "removed"},
+		{Title: "Downgrade", UpgradeGroup: "pro", DowngradeGroup: "default"},
+	}
+	require.NoError(t, db.Create(&plans).Error)
+	require.NoError(t, db.Model(&plans[1]).Update("enabled", false).Error)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/?default_group=pro&default_subscription_plan_id=1", nil)
+	for i, tc := range []struct {
+		name, group     string
+		planID          int
+		wantGroup, prev string
+		gift            bool
+	}{
+		{"none", "", 0, "default", "", false},
+		{"group", "vip", 0, "vip", "", false},
+		{"plan", "", plans[1].Id, "pro", "default", true},
+		{"basic", "vip", plans[0].Id, "vip", "", true},
+		{"both", "vip", plans[1].Id, "pro", "vip", true},
+		{"same", "vip", plans[2].Id, "vip", "vip", true},
+		{"bad-group", "removed", plans[1].Id, "pro", "default", true},
+		{"bad-plan", "vip", 999999, "vip", "", false},
+		{"bad-upgrade", "vip", plans[3].Id, "vip", "", false},
+		{"downgrade", "vip", plans[4].Id, "pro", "vip", true},
+		{"overlap", "vip", plans[1].Id, "pro", "vip", true},
+		{"rollback", "vip", plans[1].Id, "vip", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := &model.CustomOAuthProvider{Id: i + 1, Slug: "test", DefaultGroup: tc.group, DefaultSubscriptionPlanId: tc.planID}
+			provider := oauth.NewGenericOAuthProvider(config)
+			identity := &oauth.OAuthUser{ProviderUserID: "shared-subject", Username: tc.name, Extra: map[string]any{"default_group": "pro", "default_subscription_plan_id": plans[1].Id}}
+			if tc.name == "rollback" {
+				require.NoError(t, db.Callback().Create().Before("gorm:create").Register("reject_gift", func(tx *gorm.DB) {
+					if _, ok := tx.Statement.Dest.(*model.UserSubscription); ok {
+						tx.AddError(errors.New("gift rejected"))
+					}
+				}))
+				t.Cleanup(func() { require.NoError(t, db.Callback().Create().Remove("reject_gift")) })
+			}
+			user, _, err := findOrCreateOAuthUser(ctx, provider, identity, nil, "")
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantGroup, user.Group)
+			config.DefaultGroup = "pro"
+			config.DefaultSubscriptionPlanId = plans[1].Id
+			existing, _, err := findOrCreateOAuthUser(ctx, provider, identity, nil, "")
+			require.NoError(t, err)
+			assert.Equal(t, user.Id, existing.Id)
+			assert.Equal(t, tc.wantGroup, existing.Group)
+			var subs []model.UserSubscription
+			require.NoError(t, db.Where("user_id = ?", user.Id).Find(&subs).Error)
+			if !tc.gift {
+				assert.Empty(t, subs)
+				return
+			}
+			require.Len(t, subs, 1)
+			sub := subs[0]
+			assert.Equal(t, tc.planID, sub.PlanId)
+			assert.Equal(t, "oauth", sub.Source)
+			assert.Equal(t, tc.prev, sub.PrevUserGroup)
+			want := tc.prev
+			switch tc.name {
+			case "both":
+				require.NoError(t, db.Model(&sub).Update("end_time", 1).Error)
+				n, err := model.ExpireDueSubscriptions(10)
+				require.NoError(t, err)
+				require.Equal(t, 1, n)
+			case "downgrade", "overlap":
+				want = "default"
+				if tc.name == "overlap" {
+					require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+						_, err := model.CreateUserSubscriptionFromPlanTx(tx, user.Id, &plans[1], "admin")
+						return err
+					}))
+					want = "pro"
+				}
+				_, err := model.AdminInvalidateUserSubscription(sub.Id)
+				require.NoError(t, err)
+			default:
+				return
+			}
+			var stored model.User
+			require.NoError(t, db.First(&stored, user.Id).Error)
+			assert.Equal(t, want, stored.Group)
+		})
+	}
+}
+
+func TestCustomOAuthRegistrationSettings(t *testing.T) {
+	setupSecurityEnrollmentTest(t)
+	db := model.DB
+	require.NoError(t, db.AutoMigrate(&model.CustomOAuthProvider{}, &model.SystemTask{}, &model.SubscriptionPlan{}))
+	plan := model.SubscriptionPlan{Title: "Gift"}
+	require.NoError(t, db.Create(&plan).Error)
+	require.NoError(t, db.Model(&plan).Update("enabled", false).Error)
+	const slug = "registration-settings-test"
+	t.Cleanup(func() { oauth.UnregisterCustomProvider(slug) })
+	var id int
+	for _, tc := range []struct {
+		body    string
+		success bool
+		group   string
+		planID  int
+	}{
+		{fmt.Sprintf(`{"slug":"%s","name":"Example","client_id":"client","client_secret":"test-only","authorization_endpoint":"https://example.org/auth","token_endpoint":"https://example.org/token","user_info_endpoint":"https://example.org/user","default_group":"default","default_subscription_plan_id":%d}`, slug, plan.Id), true, "default", plan.Id},
+		{`{"default_group":"missing-group"}`, false, "", 0},
+		{`{"default_subscription_plan_id":999999}`, false, "", 0},
+		{`{"default_subscription_plan_id":-1}`, false, "", 0},
+		{`{"name":"Changed"}`, true, "default", plan.Id},
+		{`{"default_group":"","default_subscription_plan_id":0}`, true, "", 0},
+	} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+		if id == 0 {
+			CreateCustomOAuthProvider(c)
+		} else {
+			c.Params = gin.Params{{Key: "id", Value: fmt.Sprint(id)}}
+			UpdateCustomOAuthProvider(c)
+		}
+		var result struct {
+			Success bool                        `json:"success"`
+			Data    CustomOAuthProviderResponse `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &result))
+		require.Equal(t, tc.success, result.Success, w.Body.String())
+		assert.NotContains(t, w.Body.String(), "test-only")
+		if !tc.success {
+			continue
+		}
+		id = result.Data.Id
+		require.Positive(t, id)
+		assert.Equal(t, tc.group, result.Data.DefaultGroup)
+		assert.Equal(t, tc.planID, result.Data.DefaultSubscriptionPlanId)
+		stored, err := model.GetCustomOAuthProviderById(id)
+		require.NoError(t, err)
+		assert.Equal(t, tc.group, stored.DefaultGroup)
+		assert.Equal(t, tc.planID, stored.DefaultSubscriptionPlanId)
+	}
+}
+
+func TestCustomOAuthBindingDoesNotGrantRegistrationGift(t *testing.T) {
+	user, session := setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionPlan{}, &model.UserSubscription{}))
+	plan := model.SubscriptionPlan{Title: "Gift", UpgradeGroup: "default"}
+	require.NoError(t, model.DB.Create(&plan).Error)
+	config := &model.CustomOAuthProvider{Id: 42, Slug: "gift", DefaultSubscriptionPlanId: plan.Id}
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		return model.UpdateUserOAuthBindingForSessionWithTx(tx, session, config.Id, "linked")
+	}))
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	existing, _, err := findOrCreateOAuthUser(ctx, oauth.NewGenericOAuthProvider(config), &oauth.OAuthUser{ProviderUserID: "linked"}, nil, "")
+	require.NoError(t, err)
+	assert.Equal(t, user.Id, existing.Id)
+	assert.Equal(t, user.Group, existing.Group)
+	var count int64
+	require.NoError(t, model.DB.Model(&model.UserSubscription{}).Where("user_id = ?", user.Id).Count(&count).Error)
+	assert.Zero(t, count)
 }

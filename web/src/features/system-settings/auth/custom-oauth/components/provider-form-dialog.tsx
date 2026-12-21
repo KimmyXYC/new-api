@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
+import { useQuery } from '@tanstack/react-query'
 import { useEffect } from 'react'
 import { type Resolver, useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -26,6 +27,7 @@ import { Dialog } from '@/components/dialog'
 import { JsonCodeEditor } from '@/components/json-code-editor'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { Combobox } from '@/components/ui/combobox'
 import {
   Form,
   FormControl,
@@ -46,6 +48,8 @@ import {
 } from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
+import { getAdminPlans, getGroups } from '@/features/subscriptions/api'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
 import {
   SettingsForm,
@@ -85,6 +89,34 @@ export function ProviderFormDialog(props: ProviderFormDialogProps) {
   const createProvider = useCreateProvider()
   const updateProvider = useUpdateProvider()
 
+  const groups = useQuery({
+    queryKey: ['custom-oauth', 'groups'],
+    queryFn: async () => requireServerSuccess(await getGroups()).data ?? [],
+    enabled: props.open,
+  })
+  const plans = useQuery({
+    queryKey: ['admin-subscription-plans', 'custom-oauth'],
+    queryFn: async () => requireServerSuccess(await getAdminPlans()).data ?? [],
+    enabled: props.open,
+  })
+  const groupOptions = [
+    { value: '', label: t('None') },
+    ...(groups.data ?? []).map((group) => ({ value: group, label: group })),
+  ]
+  const planOptions = [
+    { value: '0', label: t('None') },
+    ...(plans.data ?? []).map(({ plan }) => ({
+      value: String(plan.id),
+      label: [
+        plan.title || `#${plan.id}`,
+        plan.upgrade_group && `→ ${plan.upgrade_group}`,
+        !plan.enabled && `(${t('Unlisted plan')})`,
+      ]
+        .filter(Boolean)
+        .join(' '),
+    })),
+  ]
+
   const form = useForm<CustomOAuthFormValues>({
     resolver: zodResolver(
       customOAuthFormSchema
@@ -106,6 +138,8 @@ export function ProviderFormDialog(props: ProviderFormDialogProps) {
       email_field: '',
       well_known: '',
       auth_style: 0,
+      default_group: '',
+      default_subscription_plan_id: 0,
       access_policy: '',
       access_denied_message: '',
     },
@@ -137,6 +171,9 @@ export function ProviderFormDialog(props: ProviderFormDialogProps) {
         email_field: props.provider.email_field || '',
         well_known: props.provider.well_known || '',
         auth_style: props.provider.auth_style ?? 0,
+        default_group: props.provider.default_group ?? '',
+        default_subscription_plan_id:
+          props.provider.default_subscription_plan_id ?? 0,
         access_policy: props.provider.access_policy || '',
         access_denied_message: props.provider.access_denied_message || '',
       })
@@ -158,6 +195,8 @@ export function ProviderFormDialog(props: ProviderFormDialogProps) {
         email_field: '',
         well_known: '',
         auth_style: 0,
+        default_group: '',
+        default_subscription_plan_id: 0,
         access_policy: '',
         access_denied_message: '',
       })
@@ -595,6 +634,78 @@ export function ProviderFormDialog(props: ProviderFormDialogProps) {
             </div>
           </div>
 
+          <Separator />
+
+          <div className='space-y-4'>
+            <h4 className='text-sm font-medium'>
+              {t('New user registration settings')}
+            </h4>
+            <div className='grid gap-4 sm:grid-cols-2'>
+              <FormField
+                control={form.control}
+                name='default_group'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Default group')}</FormLabel>
+                    <FormControl>
+                      <Combobox
+                        options={groupOptions}
+                        value={field.value}
+                        onValueChange={field.onChange}
+                        disabled={!groups.data}
+                      />
+                    </FormControl>
+                    {groups.isError && (
+                      <FormDescription>{t('Failed to load')}</FormDescription>
+                    )}
+                    {groups.isSuccess &&
+                      field.value &&
+                      !groups.data.includes(field.value) && (
+                        <FormDescription>
+                          {t('The default group does not exist')}
+                        </FormDescription>
+                      )}
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='default_subscription_plan_id'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Registration gift plan')}</FormLabel>
+                    <FormControl>
+                      <Combobox
+                        options={planOptions}
+                        value={String(field.value)}
+                        onValueChange={(value) => field.onChange(Number(value))}
+                        disabled={!plans.data}
+                      />
+                    </FormControl>
+                    {plans.isError && (
+                      <FormDescription>{t('Failed to load')}</FormDescription>
+                    )}
+                    {plans.isSuccess &&
+                      field.value > 0 &&
+                      !plans.data.some(
+                        ({ plan }) => plan.id === field.value
+                      ) && (
+                        <FormDescription>
+                          {t('The subscription plan does not exist')}
+                        </FormDescription>
+                      )}
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            </div>
+            <p className='text-muted-foreground text-sm'>
+              {t(
+                'Only new accounts receive the plan. Its upgrade group takes priority, and the default group is saved as the pre-purchase group.'
+              )}
+            </p>
+          </div>
           <Separator />
 
           {/* Advanced */}

@@ -37,6 +37,7 @@ import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
 
 import { SettingsPageProvider } from '../../components/settings-page-context'
+import { ProviderFormDialog } from '../custom-oauth/components/provider-form-dialog'
 import { OAuthSection } from '../oauth-section'
 
 const defaults: ComponentProps<typeof OAuthSection>['defaultValues'] = {
@@ -336,4 +337,75 @@ describe('OAuth settings saves', () => {
       })
     )
   })
+})
+
+it('shows the registration gift and clears both defaults', async () => {
+  vi.spyOn(api, 'get').mockImplementation(async (path) => ({
+    data: {
+      success: true,
+      data:
+        path === '/api/group'
+          ? ['vip']
+          : [
+              {
+                plan: {
+                  id: 9,
+                  title: 'Gift',
+                  enabled: false,
+                  upgrade_group: 'pro',
+                },
+              },
+            ],
+    },
+  }))
+  const user = userEvent.setup()
+  render(
+    <I18nextProvider i18n={testI18n}>
+      <QueryClientProvider client={new QueryClient()}>
+        <ProviderFormDialog
+          open
+          onOpenChange={vi.fn()}
+          serverAddress='https://example.org'
+          provider={{
+            id: 1,
+            slug: 'test',
+            name: 'Test',
+            icon: '',
+            enabled: true,
+            client_id: 'client',
+            client_secret: '',
+            authorization_endpoint: 'https://example.org/auth',
+            token_endpoint: 'https://example.org/token',
+            user_info_endpoint: 'https://example.org/user',
+            scopes: '',
+            user_id_field: 'sub',
+            username_field: '',
+            display_name_field: '',
+            email_field: '',
+            well_known: '',
+            auth_style: 0,
+            access_policy: '',
+            access_denied_message: '',
+            default_group: 'vip',
+            default_subscription_plan_id: 9,
+          }}
+        />
+      </QueryClientProvider>
+    </I18nextProvider>
+  )
+  await screen.findByDisplayValue('Gift → pro (Unlisted plan)')
+  for (const name of ['Default group', 'Registration gift plan']) {
+    await user.click(screen.getByRole('combobox', { name }))
+    await user.click(await screen.findByRole('option', { name: 'None' }))
+  }
+  await user.click(screen.getByRole('button', { name: 'Update Provider' }))
+  await waitFor(() =>
+    expect(api.put).toHaveBeenCalledWith(
+      '/api/custom-oauth-provider/1',
+      expect.objectContaining({
+        default_group: '',
+        default_subscription_plan_id: 0,
+      })
+    )
+  )
 })
