@@ -167,7 +167,20 @@ func (r request) chatRequest(ctx context.Context, info convmeta.Meta) (*dto.Gene
 	case *dto.GeminiChatRequest:
 		v.N = src.GenerationConfig.CandidateCount
 	}
-	if r.system != "" {
+	if len(r.systemBlocks) > 0 {
+		var sysContent []dto.MediaContent
+		for _, sb := range r.systemBlocks {
+			if sb.text == "" {
+				continue
+			}
+			sysContent = append(sysContent, dto.MediaContent{Type: "text", Text: sb.text, CacheControl: sb.cacheControl})
+		}
+		if len(sysContent) > 0 {
+			msg := dto.Message{Role: "system"}
+			msg.SetMediaContent(sysContent)
+			v.Messages = append(v.Messages, msg)
+		}
+	} else if r.system != "" {
 		v.Messages = append(v.Messages, dto.Message{Role: "system", Content: r.system})
 	}
 	for _, t := range r.turns {
@@ -320,8 +333,18 @@ func (r request) applyOptions(ctx context.Context, info convmeta.Meta, out any) 
 				return err
 			}
 			if src.ResponseFormat != nil {
-				g.ResponseMimeType = "application/json"
-				gemini.ApplyResponseSchema(ctx, g, src.ResponseFormat.JsonSchema, "response_format.json_schema", opts.Gemini.SupportsJSONSchemaModel(model))
+				switch src.ResponseFormat.Type {
+				case "json_object":
+					g.ResponseMimeType = "application/json"
+				case "json_schema":
+					g.ResponseMimeType = "application/json"
+					gemini.ApplyResponseSchema(ctx, g, src.ResponseFormat.JsonSchema, "response_format.json_schema", opts.Gemini.SupportsJSONSchemaModel(model))
+				case "":
+					if len(src.ResponseFormat.JsonSchema) > 0 {
+						g.ResponseMimeType = "application/json"
+						gemini.ApplyResponseSchema(ctx, g, src.ResponseFormat.JsonSchema, "response_format.json_schema", opts.Gemini.SupportsJSONSchemaModel(model))
+					}
+				}
 			}
 			return gemini.ApplyThinkingConfig(ctx, v, info, *src)
 		case *dto.OpenAIResponsesRequest:

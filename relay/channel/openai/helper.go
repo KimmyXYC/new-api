@@ -171,18 +171,6 @@ func handleClaudeFormat(c *gin.Context, data string, info *relaycommon.RelayInfo
 	if !ok {
 		return fmt.Errorf("expected Claude stream responses, got %T", result.Value)
 	}
-	// The converter waits for trailing usage after a finish. If no finish
-	// arrived, only a clean [DONE] can confirm completion.
-	if finalUsage != nil && !state.Done {
-		end := info.StreamStatus.OutcomeSnapshot()
-		if end.Response == relaycommon.ResponseOutcomeCompleted ||
-			(end.Response == relaycommon.ResponseOutcomeUnknown && end.EndReason == relaycommon.StreamEndReasonDone && !end.HasErrors) {
-			// Fill gaps with the host estimate without modifying the billing snapshot.
-			fallback := dto.MergeUsageNonZero(nil, finalUsage)
-			state.Usage = dto.MergeUsageNonZero(fallback, state.Usage)
-			claudeResponses = append(claudeResponses, relayconvert.FinalizeStreamResponseOpenAI2Claude(info)...)
-		}
-	}
 	for _, resp := range claudeResponses {
 		if resp.Type == "error" {
 			info.StreamStatus.MarkFailed(string(types.ErrorCodeBadResponse), "api_error", 0)
@@ -337,11 +325,32 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 		helper.Done(c)
 
 	case types.RelayFormatClaude:
-		if lastStreamData == "" {
+		if lastStreamData != "" {
+			if err := handleClaudeFormat(c, lastStreamData, info, usage); err != nil {
+				common.SysLog(common.LogText("error converting Claude stream response: %s", err.Error()))
+				return
+			}
+		}
+		state := info.EnsureClaudeConvertInfo()
+		if state.Done || info.StreamStatus.ResponseFailed() {
 			return
 		}
-		if err := handleClaudeFormat(c, lastStreamData, info, usage); err != nil {
-			common.SysLog(common.LogText("error converting Claude stream response: %s", err.Error()))
+		// Only flush buffered tools and terminal frames after confirmed completion.
+		end := info.StreamStatus.OutcomeSnapshot()
+		if end.Response == relaycommon.ResponseOutcomeCompleted ||
+			(end.Response == relaycommon.ResponseOutcomeUnknown && end.EndReason == relaycommon.StreamEndReasonDone && !end.HasErrors) {
+			fallback := dto.MergeUsageNonZero(nil, usage)
+			state.Usage = dto.MergeUsageNonZero(fallback, state.Usage)
+			finalResponses, err := relayconvert.FinalizeChatClaudeFrame(info)
+			if err != nil {
+				info.StreamStatus.MarkFailed(string(types.ErrorCodeBadResponse), "api_error", 0)
+				common.SysLog(common.LogText("error finalizing Claude stream response: %s", err.Error()))
+				return
+			}
+			for _, resp := range finalResponses {
+				_ = helper.ClaudeData(c, *resp)
+			}
+			state.Done = true
 		}
 
 	case types.RelayFormatGemini:

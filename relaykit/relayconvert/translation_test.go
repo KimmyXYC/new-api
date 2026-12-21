@@ -628,6 +628,7 @@ func TestFlowayParityExtensions(t *testing.T) {
 				{"type":"function","name":"mcp__read","parameters":{"type":"object","properties":{"a":{"type":"string"}}}},
 				{"type":"namespace","name":"mcp","tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]}
 			]`),
+			ToolChoice: []byte(`{"type":"function","namespace":"mcp","name":"read"}`),
 		}
 		res, err := ConvertRequest(nil, info, types.RelayFormatOpenAI, req)
 		require.NoError(t, err)
@@ -635,6 +636,9 @@ func TestFlowayParityExtensions(t *testing.T) {
 		require.Len(t, chatReq.Tools, 2)
 		assert.Equal(t, "mcp__read", chatReq.Tools[0].Function.Name)
 		assert.Equal(t, "mcp__read_2", chatReq.Tools[1].Function.Name)
+		choiceWire, err := kitutil.Marshal(chatReq.ToolChoice)
+		require.NoError(t, err)
+		assert.Contains(t, string(choiceWire), `"name":"mcp__read_2"`)
 		require.NotNil(t, info.ResponsesTools)
 		ns, orig := info.ResponsesTools.ResponsesToolName("mcp__read_2")
 		assert.Equal(t, "mcp", ns)
@@ -765,6 +769,10 @@ func TestFlowayParityExtensions(t *testing.T) {
 		require.NoError(t, err)
 		chatReq := chatRes.Value.(*dto.GeneralOpenAIRequest)
 		require.Len(t, chatReq.Messages, 2)
+		sysParts := chatReq.Messages[0].ParseContent()
+		require.Len(t, sysParts, 1)
+		assert.Equal(t, "cached sys", sysParts[0].Text)
+		assert.JSONEq(t, `{"type":"ephemeral"}`, string(sysParts[0].CacheControl))
 		userParts := chatReq.Messages[1].ParseContent()
 		require.Len(t, userParts, 1)
 		assert.Equal(t, "<document title=\"Notes\">\nbody text\n</document>", userParts[0].Text)
@@ -801,6 +809,93 @@ func TestFlowayParityExtensions(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, string(claudeWire), `"cache_control":{"type":"ephemeral"}`)
 		assert.Contains(t, string(claudeWire), "cannot comply")
+		var diagCodes []string
+		for _, d := range claudeRes.Diagnostics {
+			diagCodes = append(diagCodes, d.Code)
+		}
+		assert.Contains(t, diagCodes, "unsupported_audio_input")
+		assert.Contains(t, diagCodes, "unsupported_file_id")
+	})
+
+	t.Run("chat multimodal tool message converts cleanly to claude and responses", func(t *testing.T) {
+		chatReq := &dto.GeneralOpenAIRequest{
+			Model:     "claude-test",
+			MaxTokens: kitutil.GetPointer(uint(100)),
+			Messages: []dto.Message{
+				{Role: "user", Content: "screenshot"},
+				{Role: "assistant", ToolCalls: []byte(`[{"id":"call_img","type":"function","function":{"name":"snap","arguments":"{}"}}]`)},
+				{Role: "tool", ToolCallId: "call_img", Content: []any{
+					map[string]any{"type": "text", "text": "captured"},
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,aGVsbG8="}},
+				}},
+			},
+		}
+		cRes, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatClaude, chatReq)
+		require.NoError(t, err)
+		cWire, err := kitutil.Marshal(cRes.Value)
+		require.NoError(t, err)
+		assert.NotContains(t, string(cWire), `"image_url"`)
+		assert.Contains(t, string(cWire), `"type":"image"`)
+		assert.Contains(t, string(cWire), `"data":"aGVsbG8="`)
+
+		rRes, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatOpenAIResponses, chatReq)
+		require.NoError(t, err)
+		rWire := string(rRes.Value.(*dto.OpenAIResponsesRequest).Input)
+		assert.NotContains(t, rWire, `"image_url":{"url"`)
+		assert.Contains(t, rWire, `"type":"input_image"`)
+		assert.Contains(t, rWire, "data:image/png;base64,aGVsbG8=")
+	})
+
+	t.Run("streaming sidecar preserves claude server_tool_use input json deltas", func(t *testing.T) {
+		key := func() ([]byte, error) { return bytes.Repeat([]byte{11}, 32), nil }
+		info := &convmeta.Values{ChannelMetaAttached: true, UpstreamModelName: "claude-test", Options: &convmeta.Options{TurnKey: key}}
+		state, err := NewResponseStreamState(types.RelayFormatClaude, types.RelayFormatOpenAI, ResponseStreamOptions{ID: "chatcmpl-s", Model: "claude-test", Created: 1700000000})
+		require.NoError(t, err)
+		chunks := []any{
+			claudeStreamChunk(`{"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","model":"claude-test","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}`),
+			claudeStreamChunk(`{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv_stream","name":"web_search","input":{}}}`),
+			claudeStreamChunk(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}`),
+			claudeStreamChunk(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"tokyo\"}"}}`),
+			claudeStreamChunk(`{"type":"content_block_stop","index":0}`),
+			claudeStreamChunk(`{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`),
+			claudeStreamChunk(`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Clear skies."}}`),
+			claudeStreamChunk(`{"type":"content_block_stop","index":1}`),
+			claudeStreamChunk(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`),
+			claudeStreamChunk(`{"type":"message_stop"}`),
+		}
+		var text strings.Builder
+		var details []byte
+		for _, chunk := range chunks {
+			res, err := ConvertStreamResponseChunk(nil, info, state, chunk)
+			require.NoError(t, err)
+			for _, r := range res {
+				c := r.Value.(*dto.ChatCompletionsStreamResponse)
+				if len(c.Choices) == 0 {
+					continue
+				}
+				text.WriteString(c.Choices[0].Delta.GetContentString())
+				if len(c.Choices[0].Delta.ReasoningDetails) > 0 {
+					details = c.Choices[0].Delta.ReasoningDetails
+				}
+			}
+		}
+		require.Contains(t, string(details), "TkFU")
+		nextReq := &dto.GeneralOpenAIRequest{
+			Model:     "claude-test",
+			MaxTokens: kitutil.GetPointer(uint(100)),
+			Messages: []dto.Message{
+				{Role: "user", Content: "tokyo weather"},
+				{Role: "assistant", Content: text.String(), ReasoningDetails: details},
+				{Role: "user", Content: "tomorrow?"},
+			},
+		}
+		out, err := ConvertRequest(nil, info, types.RelayFormatClaude, nextReq)
+		require.NoError(t, err)
+		wire, err := kitutil.Marshal(out.Value)
+		require.NoError(t, err)
+		assert.Contains(t, string(wire), `"type":"server_tool_use"`)
+		assert.Contains(t, string(wire), `"query":"tokyo"`)
+		assert.Contains(t, string(wire), "Clear skies.")
 	})
 
 	t.Run("sidecar recovers native server tool blocks across turns", func(t *testing.T) {
@@ -839,5 +934,317 @@ func TestFlowayParityExtensions(t *testing.T) {
 		assert.Contains(t, string(wire), `"type":"server_tool_use"`)
 		assert.Contains(t, string(wire), `"type":"web_search_tool_result"`)
 		assert.Contains(t, string(wire), "It is sunny.")
+	})
+
+	t.Run("response_format text does not force gemini json, native_block does not leak to claude, multi-system cache_control preserves first system, and response refusal converts", func(t *testing.T) {
+		// 1. response_format: {type: "text"} -> Gemini must NOT set responseMimeType=application/json.
+		textFmtReq := &dto.GeneralOpenAIRequest{
+			Model:          "gemini-test",
+			Messages:       []dto.Message{{Role: "user", Content: "hi"}},
+			ResponseFormat: &dto.ResponseFormat{Type: "text"},
+		}
+		gRes, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatGemini, textFmtReq)
+		require.NoError(t, err)
+		assert.Empty(t, gRes.Value.(*dto.GeminiChatRequest).GenerationConfig.ResponseMimeType)
+
+		// 2. Two leading system messages where only the 2nd has cache_control must keep the 1st system text.
+		multiSysReq := &dto.GeneralOpenAIRequest{
+			Model:     "claude-test",
+			MaxTokens: kitutil.GetPointer(uint(100)),
+			Messages: []dto.Message{
+				{Role: "system", Content: "base rules"},
+				{Role: "system", Content: []dto.MediaContent{{Type: "text", Text: "cached context", CacheControl: []byte(`{"type":"ephemeral"}`)}}},
+				{Role: "user", Content: "hi"},
+			},
+		}
+		cRes, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatClaude, multiSysReq)
+		require.NoError(t, err)
+		sysBlocks := cRes.Value.(*dto.ClaudeRequest).System.([]dto.ClaudeMediaMessage)
+		require.Len(t, sysBlocks, 2)
+		assert.Equal(t, "base rules", sysBlocks[0].GetText())
+		assert.Equal(t, "cached context", sysBlocks[1].GetText())
+		assert.JSONEq(t, `{"type":"ephemeral"}`, string(sysBlocks[1].CacheControl))
+
+		// 3. Responses web_search_call -> Claude response must NOT leak raw Responses web_search_call block into Claude content.
+		respWithHosted := &dto.OpenAIResponsesResponse{
+			ID:     "resp_hosted",
+			Model:  "gpt-test",
+			Status: []byte(`"completed"`),
+			Output: []dto.ResponsesOutput{
+				{Type: "web_search_call", ID: "ws_1", Status: "completed"},
+				{Type: "message", Role: "assistant", Status: "completed", Content: []dto.ResponsesOutputContent{{Type: "output_text", Text: "Found it."}}},
+			},
+		}
+		cFromResp, err := ConvertResponse(nil, goldenInfo(), types.RelayFormatClaude, respWithHosted)
+		require.NoError(t, err)
+		cWire, err := kitutil.Marshal(cFromResp.Value)
+		require.NoError(t, err)
+		assert.NotContains(t, string(cWire), `"type":"web_search_call"`)
+		assert.Contains(t, string(cWire), "Found it.")
+
+		// 4. Non-streaming refusal converts across Responses -> Chat -> Responses -> Gemini.
+		refusalResp := &dto.OpenAIResponsesResponse{
+			ID:     "resp_ref",
+			Model:  "gpt-test",
+			Status: []byte(`"completed"`),
+			Output: []dto.ResponsesOutput{{
+				Type:    "message",
+				Role:    "assistant",
+				Status:  "completed",
+				Content: []dto.ResponsesOutputContent{{Type: "refusal", Refusal: "policy refusal"}},
+			}},
+		}
+		chatFromRef, err := ConvertResponse(nil, goldenInfo(), types.RelayFormatOpenAI, refusalResp)
+		require.NoError(t, err)
+		chatRef := chatFromRef.Value.(*dto.OpenAITextResponse)
+		require.NotNil(t, chatRef.Choices[0].Message.Refusal)
+		assert.Equal(t, "policy refusal", *chatRef.Choices[0].Message.Refusal)
+
+		respFromChatRef, err := ConvertResponse(nil, goldenInfo(), types.RelayFormatOpenAIResponses, chatRef)
+		require.NoError(t, err)
+		rOut := respFromChatRef.Value.(*dto.OpenAIResponsesResponse)
+		require.Len(t, rOut.Output, 1)
+		assert.Equal(t, "refusal", rOut.Output[0].Content[0].Type)
+		assert.Equal(t, "policy refusal", rOut.Output[0].Content[0].Refusal)
+
+		gemFromRef, err := ConvertResponse(nil, goldenInfo(), types.RelayFormatGemini, refusalResp)
+		require.NoError(t, err)
+		gOut := gemFromRef.Value.(*dto.GeminiChatResponse)
+		assert.Equal(t, "policy refusal", gOut.Candidates[0].Content.Parts[0].Text)
+	})
+
+	t.Run("responses empty content message does not error, output_item.done does not repeat tool name, and chat stream refusal forwards", func(t *testing.T) {
+		// 1. Empty string / null / missing content in Responses input must not fail JSON unmarshal.
+		emptyRespReq := &dto.OpenAIResponsesRequest{
+			Model:           "claude-test",
+			MaxOutputTokens: kitutil.GetPointer(uint(100)),
+			Input: []byte(`[
+				{"type":"message","role":"system","content":""},
+				{"type":"message","role":"user","content":"hello"},
+				{"type":"message","role":"assistant","content":""},
+				{"type":"message","role":"assistant"},
+				{"type":"message","role":"user","content":"still there"}
+			]`),
+		}
+		cRes, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatClaude, emptyRespReq)
+		require.NoError(t, err)
+		cReq := cRes.Value.(*dto.ClaudeRequest)
+		require.Len(t, cReq.Messages, 1)
+		blocks := cReq.Messages[0].Content.([]dto.ClaudeMediaMessage)
+		require.Len(t, blocks, 2)
+		assert.Equal(t, "hello", blocks[0].GetText())
+		assert.Equal(t, "still there", blocks[1].GetText())
+
+		// 2. Responses stream output_item.added + output_item.done must NOT duplicate tool name/id in Chat chunks.
+		state, err := NewResponseStreamState(types.RelayFormatOpenAIResponses, types.RelayFormatOpenAI, ResponseStreamOptions{ID: "chatcmpl-1", Model: "gpt-test"})
+		require.NoError(t, err)
+		r1, err := ConvertStreamResponseChunk(nil, goldenInfo(), state, responsesStreamChunk(`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","namespace":"mcp","name":"get_time","arguments":""}}`))
+		require.NoError(t, err)
+		r2, err := ConvertStreamResponseChunk(nil, goldenInfo(), state, responsesStreamChunk(`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c1","namespace":"mcp","name":"get_time","arguments":"{\"tz\":\"UTC\"}"}}`))
+		require.NoError(t, err)
+		require.Len(t, r1, 1)
+		c1 := r1[0].Value.(dto.ChatCompletionsStreamResponse)
+		assert.Equal(t, "mcp__get_time", c1.Choices[0].Delta.ToolCalls[0].Function.Name)
+		assert.Equal(t, "c1", c1.Choices[0].Delta.ToolCalls[0].ID)
+		require.Len(t, r2, 1)
+		c2 := r2[0].Value.(dto.ChatCompletionsStreamResponse)
+		assert.Empty(t, c2.Choices[0].Delta.ToolCalls[0].Function.Name)
+		assert.Empty(t, c2.Choices[0].Delta.ToolCalls[0].ID)
+		assert.Equal(t, `{"tz":"UTC"}`, c2.Choices[0].Delta.ToolCalls[0].Function.Arguments)
+
+		// 3. OpenAI Chat streaming delta.refusal forwards to Claude text_delta instead of dropping silently.
+		cState, err := NewResponseStreamState(types.RelayFormatOpenAI, types.RelayFormatClaude, ResponseStreamOptions{ID: "msg_ref", Model: "gpt-test"})
+		require.NoError(t, err)
+		refChunks, err := ConvertStreamResponseChunk(nil, goldenInfo(), cState, chatStreamChunk(`{"choices":[{"index":0,"delta":{"refusal":"blocked"}}]}`))
+		require.NoError(t, err)
+		wire, err := kitutil.Marshal(refChunks)
+		require.NoError(t, err)
+		assert.Contains(t, string(wire), "blocked")
+
+		// 4. Claude text-only array tool_result -> Gemini extracts text instead of serializing raw array;
+		//    Claude document (text + url) tool_result -> Responses uses input_text and file_url (not invalid base64 file_data).
+		claudeToolReq := &dto.ClaudeRequest{
+			Model:     "gemini-test",
+			MaxTokens: kitutil.GetPointer(uint(100)),
+			Messages: []dto.ClaudeMessage{
+				{Role: "user", Content: "check"},
+				{Role: "assistant", Content: []dto.ClaudeMediaMessage{{Type: "tool_use", Id: "c1", Name: "lookup", Input: map[string]any{}}}},
+				{Role: "user", Content: []dto.ClaudeMediaMessage{{
+					Type:      "tool_result",
+					ToolUseId: "c1",
+					Content: []any{
+						map[string]any{"type": "text", "text": "15 degrees"},
+					},
+				}}},
+			},
+		}
+		gFromClaude, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatGemini, claudeToolReq)
+		require.NoError(t, err)
+		gResp := gFromClaude.Value.(*dto.GeminiChatRequest).Contents[2].Parts[0].FunctionResponse
+		require.NotNil(t, gResp)
+		assert.Equal(t, "15 degrees", gResp.Response["content"])
+
+		claudeDocToolReq := &dto.ClaudeRequest{
+			Model:     "gpt-test",
+			MaxTokens: kitutil.GetPointer(uint(100)),
+			Messages: []dto.ClaudeMessage{
+				{Role: "user", Content: "read"},
+				{Role: "assistant", Content: []dto.ClaudeMediaMessage{{Type: "tool_use", Id: "c2", Name: "fetch", Input: map[string]any{}}}},
+				{Role: "user", Content: []dto.ClaudeMediaMessage{{
+					Type:      "tool_result",
+					ToolUseId: "c2",
+					Content: []any{
+						map[string]any{"type": "document", "title": "Spec", "source": map[string]any{"type": "text", "media_type": "text/plain", "data": "plain text"}},
+						map[string]any{"type": "document", "source": map[string]any{"type": "url", "url": "https://example.com/a.pdf"}},
+					},
+				}}},
+			},
+		}
+		rFromClaudeDoc, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatOpenAIResponses, claudeDocToolReq)
+		require.NoError(t, err)
+		rDocWire := string(rFromClaudeDoc.Value.(*dto.OpenAIResponsesRequest).Input)
+		assert.NotContains(t, rDocWire, "data:text/plain;base64,plain text")
+		assert.Contains(t, rDocWire, `"type":"input_text"`)
+		assert.Contains(t, rDocWire, "plain text")
+		assert.Contains(t, rDocWire, `"file_url":"https://example.com/a.pdf"`)
+
+		// 5. Sidecar round-trip preserves refusal + encrypted reasoning across Responses -> Chat -> Responses.
+		key := func() ([]byte, error) { return bytes.Repeat([]byte{13}, 32), nil }
+		rtInfo := &convmeta.Values{ChannelMetaAttached: true, UpstreamModelName: "gpt-test", Options: &convmeta.Options{TurnKey: key}}
+		nativeRef := &dto.OpenAIResponsesResponse{
+			ID:     "resp_enc_ref",
+			Model:  "gpt-test",
+			Status: []byte(`"completed"`),
+			Output: []dto.ResponsesOutput{
+				{Type: "reasoning", ID: "rs_1", EncryptedContent: "enc-ref-sig"},
+				{Type: "message", Role: "assistant", Status: "completed", Content: []dto.ResponsesOutputContent{{Type: "refusal", Refusal: "cannot help"}}},
+			},
+		}
+		chatRefResp, err := ConvertResponse(nil, rtInfo, types.RelayFormatOpenAI, nativeRef)
+		require.NoError(t, err)
+		chatMsg := chatRefResp.Value.(*dto.OpenAITextResponse).Choices[0].Message
+		require.Contains(t, string(chatMsg.ReasoningDetails), "TkFU")
+		rtOut, err := ConvertRequest(nil, rtInfo, types.RelayFormatOpenAIResponses, &dto.GeneralOpenAIRequest{
+			Model:    "gpt-test",
+			Messages: []dto.Message{{Role: "user", Content: "q"}, chatMsg, {Role: "user", Content: "q2"}},
+		})
+		require.NoError(t, err)
+		rtWire := string(rtOut.Value.(*dto.OpenAIResponsesRequest).Input)
+		assert.Contains(t, rtWire, "enc-ref-sig")
+		assert.Contains(t, rtWire, "cannot help")
+	})
+
+	t.Run("stream finalize flushes calls and refusal fallback, checks incomplete gemini partial args, ensures responses created, and fixes custom choice and image detail", func(t *testing.T) {
+		// 1. Responses response.completed refusal fallback (no prior delta) reaches Chat, Claude, and Gemini.
+		completedRefusal := &dto.ResponsesStreamResponse{
+			Type: "response.completed",
+			Response: &dto.OpenAIResponsesResponse{
+				ID:     "resp_ref_stream",
+				Model:  "gpt-test",
+				Status: []byte(`"completed"`),
+				Output: []dto.ResponsesOutput{{
+					Type:    "message",
+					Role:    "assistant",
+					Status:  "completed",
+					Content: []dto.ResponsesOutputContent{{Type: "refusal", Refusal: "policy block"}},
+				}},
+			},
+		}
+		chatRefState, err := NewResponseStreamState(types.RelayFormatOpenAIResponses, types.RelayFormatOpenAI, ResponseStreamOptions{ID: "chat_ref", Model: "gpt-test"})
+		require.NoError(t, err)
+		chatRefEvents, err := ConvertStreamResponseChunk(nil, goldenInfo(), chatRefState, completedRefusal)
+		require.NoError(t, err)
+		var sawChatRefusal bool
+		for _, ev := range chatRefEvents {
+			if chunk, ok := ev.Value.(dto.ChatCompletionsStreamResponse); ok && len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Refusal != nil && *chunk.Choices[0].Delta.Refusal == "policy block" {
+				sawChatRefusal = true
+			}
+		}
+		assert.True(t, sawChatRefusal, "expected refusal delta on Chat stream from response.completed fallback")
+
+		claudeRefState, err := NewResponseStreamState(types.RelayFormatOpenAIResponses, types.RelayFormatClaude, ResponseStreamOptions{ID: "msg_ref", Model: "gpt-test"})
+		require.NoError(t, err)
+		claudeRefEvents, err := ConvertStreamResponseChunk(nil, goldenInfo(), claudeRefState, completedRefusal)
+		require.NoError(t, err)
+		var sawClaudeRefusal bool
+		for _, ev := range claudeRefEvents {
+			if cr, ok := ev.Value.(*dto.ClaudeResponse); ok && cr.Delta != nil && cr.Delta.Text != nil && *cr.Delta.Text == "policy block" {
+				sawClaudeRefusal = true
+			}
+		}
+		assert.True(t, sawClaudeRefusal, "expected text_delta on Claude stream from response.completed refusal fallback")
+
+		// 2. Gemini incomplete partialArgs errors on Finalize instead of silently dropping the tool call.
+		willContinue := true
+		partialVal := "hel"
+		gemState, err := NewResponseStreamState(types.RelayFormatGemini, types.RelayFormatOpenAI, ResponseStreamOptions{ID: "chat_partial", Model: "gemini-2.5-pro"})
+		require.NoError(t, err)
+		_, err = ConvertStreamResponseChunk(nil, goldenInfo(), gemState, &dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Index: 0,
+				Content: dto.GeminiChatContent{
+					Role: "model",
+					Parts: []dto.GeminiPart{{
+						FunctionCall: &dto.FunctionCall{
+							ID:           "call_p1",
+							FunctionName: "echo",
+							WillContinue: &willContinue,
+							PartialArgs:  []dto.GeminiPartialArg{{JSONPath: "$.text", StringValue: &partialVal}},
+						},
+					}},
+				},
+			}},
+		})
+		require.NoError(t, err)
+		_, err = FinalizeStreamResponse(nil, goldenInfo(), gemState)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "incomplete function call")
+
+		// 3. Empty Responses stream Finalize emits response.created before response.completed.
+		emptyRespState := NewChatToResponsesStreamState("resp_empty", "gpt-test")
+		emptyRespState.EmitSequenceNumber = true
+		emptyEvents := FinalizeChatCompletionsStreamToResponses(emptyRespState)
+		require.Len(t, emptyEvents, 2)
+		assert.Equal(t, "response.created", emptyEvents[0].Type)
+		assert.Equal(t, "response.completed", emptyEvents[1].Type)
+
+		// 4. Buffered tool calls flush on Finalize when upstream Chat stream ends without finish_reason.
+		chatToClaudeInfo := &convmeta.Values{ChannelMetaAttached: true, UpstreamModelName: "gpt-test"}
+		_, err = ConvertStreamResponse(nil, chatToClaudeInfo, types.RelayFormatClaude, chatStreamChunk(`{"id":"chat_1","model":"gpt-test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"go\"}"}}]}}]}`))
+		require.NoError(t, err)
+		chatToClaudeInfo.EnsureClaudeConvertInfo().Usage = &dto.Usage{PromptTokens: 5, CompletionTokens: 3, TotalTokens: 8}
+		finalClaude, err := FinalizeChatClaudeFrame(chatToClaudeInfo)
+		require.NoError(t, err)
+		var sawToolUse, sawMsgStop bool
+		for _, frame := range finalClaude {
+			if frame.ContentBlock != nil && frame.ContentBlock.Type == "tool_use" && frame.ContentBlock.Name == "lookup" {
+				sawToolUse = true
+			}
+			if frame.Type == "message_stop" {
+				sawMsgStop = true
+			}
+		}
+		assert.True(t, sawToolUse, "FinalizeChatClaudeFrame should flush buffered tool_use")
+		assert.True(t, sawMsgStop, "FinalizeChatClaudeFrame should emit message_stop")
+
+		// 5. Disambiguated namespaced Responses custom tool updates tool_choice and drops flat image detail.
+		customCollisionReq := &dto.OpenAIResponsesRequest{
+			Model: "gpt-test",
+			Input: []byte(`[{"role":"user","content":[{"type":"input_image","url":"https://example.com/a.png","detail":"original"}]}]`),
+			Tools: []byte(`[
+				{"type":"function","name":"ns_a__exec","parameters":{"type":"object"}},
+				{"type":"namespace","name":"ns_a","tools":[{"type":"custom","name":"exec","description":"run"}]}
+			]`),
+			ToolChoice: []byte(`{"type":"custom","namespace":"ns_a","name":"exec"}`),
+		}
+		chatCustomOut, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatOpenAI, customCollisionReq)
+		require.NoError(t, err)
+		chatCustomReq := chatCustomOut.Value.(*dto.GeneralOpenAIRequest)
+		choiceJSON, err := kitutil.Marshal(chatCustomReq.ToolChoice)
+		require.NoError(t, err)
+		assert.Contains(t, string(choiceJSON), `"name":"ns_a__exec_2"`)
+		imgPart := chatCustomReq.Messages[0].ParseContent()[0]
+		assert.Equal(t, "https://example.com/a.png", imgPart.GetImageMedia().Url)
+		assert.Empty(t, imgPart.GetImageMedia().Detail)
 	})
 }
