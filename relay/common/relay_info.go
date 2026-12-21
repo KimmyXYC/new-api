@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -976,6 +977,9 @@ func (info *RelayInfo) IncrSendResponseCount() {
 	info.SendResponseCount++
 }
 
+// RelayTurnSigningKey is installed by the host at startup.
+var RelayTurnSigningKey func(int) ([]byte, error)
+
 // ConvOptions snapshots host settings for the converters. Rebuilt on each
 // call site's first use; cached so one relay session sees one snapshot.
 func (info *RelayInfo) ConvOptions() *convmeta.Options {
@@ -1011,6 +1015,9 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
 	if info != nil {
 		if info.ChannelMeta != nil {
 			options.ToolLossPolicy = types.ConversionLossPolicy(info.ChannelOtherSettings.ToolLossPolicy)
+		}
+		if key, userID := RelayTurnSigningKey, info.UserId; key != nil && userID > 0 {
+			options.TurnKey = sync.OnceValues(func() ([]byte, error) { return key(userID) })
 		}
 		info.convOptions = options
 	}

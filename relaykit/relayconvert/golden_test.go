@@ -72,26 +72,6 @@ func checkGolden(t *testing.T, name string, got []byte) {
 	require.Equal(t, string(want), string(got), "conversion output drifted from golden snapshot %s", path)
 }
 
-func checkStreamEventsGolden(t *testing.T, name string, events []any) {
-	t.Helper()
-	got := marshalGolden(t, map[string]any{"events": events})
-	path := filepath.Join(goldenDir, name+".golden.json")
-	if *updateGolden {
-		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
-		require.NoError(t, os.WriteFile(path, got, 0o644))
-		return
-	}
-
-	wantData, err := os.ReadFile(path)
-	require.NoError(t, err, "golden file missing, run: cd relaykit && GOWORK=off go test ./relayconvert -run TestGolden -update")
-	var wantSnapshot map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(wantData, &wantSnapshot))
-	wantEvents, ok := wantSnapshot["events"]
-	require.True(t, ok, "stream golden snapshot %s has no events", path)
-	want := marshalGolden(t, map[string]json.RawMessage{"events": wantEvents})
-	require.Equal(t, string(want), string(got), "conversion events drifted from golden snapshot %s", path)
-}
-
 // goldenInfo mirrors the host's default converter options (new-api's
 // model_setting defaults at the time the snapshots were recorded) so the
 // golden files stay comparable across the extraction.
@@ -156,7 +136,11 @@ func fixtureRequests() map[types.RelayFormat]any {
 		"tools": [{"type": "function", "name": "get_weather", "description": "Get weather by city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]
 	}`, responses)
 
-	return map[types.RelayFormat]any{
+	claude := &dto.ClaudeRequest{}
+	mustUnmarshalFixture(`{"model":"model","system":"rules","max_tokens":100,"temperature":0,"messages":[{"role":"user","content":"question"},{"role":"assistant","content":[{"type":"tool_use","id":"id1","name":"read","input":{"q":"x"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"id1","content":"ok"}]}]}`, claude)
+	gemini := &dto.GeminiChatRequest{}
+	mustUnmarshalFixture(`{"generationConfig":{"temperature":0,"maxOutputTokens":100},"contents":[{"role":"user","parts":[{"text":"question"}]},{"role":"model","parts":[{"functionCall":{"id":"id1","name":"read","args":{"q":"x"}}}]},{"role":"user","parts":[{"functionResponse":{"id":"id1","name":"read","response":{"result":"ok"}}}]}]}`, gemini)
+	return map[types.RelayFormat]any{types.RelayFormatClaude: claude, types.RelayFormatGemini: gemini,
 		types.RelayFormatOpenAI:          openai,
 		types.RelayFormatOpenAIResponses: responses,
 	}
@@ -289,17 +273,8 @@ func allFormats() []types.RelayFormat {
 
 func TestGoldenRequestConversionMatrix(t *testing.T) {
 	requests := fixtureRequests()
-	fromFormats := []types.RelayFormat{
-		types.RelayFormatOpenAI,
-		types.RelayFormatOpenAIResponses,
-	}
-	toFormats := []types.RelayFormat{
-		types.RelayFormatOpenAI,
-		types.RelayFormatClaude,
-		types.RelayFormatOpenAIResponses,
-	}
-	for _, from := range fromFormats {
-		for _, to := range toFormats {
+	for _, from := range allFormats() {
+		for _, to := range allFormats() {
 			if from == to {
 				continue
 			}
@@ -320,8 +295,7 @@ func TestGoldenResponseConversionMatrix(t *testing.T) {
 	responses := fixtureResponses()
 	for _, from := range allFormats() {
 		for _, to := range allFormats() {
-			if from == to || to == types.RelayFormatGemini ||
-				(from == types.RelayFormatOpenAI && to == types.RelayFormatClaude) {
+			if from == to {
 				continue
 			}
 			name := fmt.Sprintf("response/%s_to_%s", from, to)
@@ -364,9 +338,7 @@ func TestGoldenStreamConversionMatrix(t *testing.T) {
 					outputs = append(outputs, r.Value)
 				}
 
-				// Billing usage has private, cross-module acceptance coverage. Keep
-				// the public golden focused on client-visible stream events.
-				checkStreamEventsGolden(t, name, outputs)
+				checkGolden(t, name, marshalGolden(t, map[string]any{"events": outputs, "usage": state.Usage()}))
 			})
 		}
 	}

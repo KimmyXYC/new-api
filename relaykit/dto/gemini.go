@@ -553,6 +553,7 @@ type GeminiChatPromptFeedback struct {
 }
 
 type GeminiChatResponse struct {
+	Error            *GeminiResponseError      `json:"error,omitempty"`
 	Candidates       []GeminiChatCandidate     `json:"candidates"`
 	PromptFeedback   *GeminiChatPromptFeedback `json:"promptFeedback,omitempty"`
 	UsageMetadata    GeminiUsageMetadata       `json:"usageMetadata"`
@@ -567,6 +568,7 @@ type GeminiChatResponse struct {
 // is silently dropped during unmarshal.
 func (r *GeminiChatResponse) UnmarshalJSON(data []byte) error {
 	var aux struct {
+		Error          *GeminiResponseError      `json:"error,omitempty"`
 		Candidates     []GeminiChatCandidate     `json:"candidates"`
 		PromptFeedback *GeminiChatPromptFeedback `json:"promptFeedback,omitempty"`
 		UsageMetadata  *GeminiUsageMetadata      `json:"usageMetadata"`
@@ -574,6 +576,7 @@ func (r *GeminiChatResponse) UnmarshalJSON(data []byte) error {
 	if err := kitutil.Unmarshal(data, &aux); err != nil {
 		return err
 	}
+	r.Error = aux.Error
 	r.Candidates = aux.Candidates
 	r.PromptFeedback = aux.PromptFeedback
 	r.HasUsageMetadata = aux.UsageMetadata != nil
@@ -733,4 +736,10 @@ func (m *GeminiEmbeddingUsageMetadata) GeminiUsageMetadata() *GeminiUsageMetadat
 
 type ContentEmbedding struct {
 	Values []float64 `json:"values"`
+}
+
+type GeminiResponseError struct {
+	Code    int    `json:"code"`
+	Status  string `json:"status"`
+	Message string `json:"message"`
 }

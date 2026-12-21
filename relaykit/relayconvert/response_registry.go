@@ -440,7 +440,7 @@ func (s *ResponseStreamState) FailResponsesStream(code string, message string, p
 		return nil, false
 	}
 	for _, state := range s.stepStates {
-		if streamState, ok := state.(*ChatToResponsesStreamState); ok {
+		if streamState, ok := responsesWriter(state); ok {
 			events := streamState.Fail(code, message, param)
 			return responseStreamResults(s, streamValuesFromAny(events), s.Usage(), s.takeDiagnostics(len(events) > 0)), true
 		}
@@ -943,7 +943,7 @@ func convertOAIChatStreamResponseToOAIResponses(_ context.Context, info convmeta
 	if err != nil {
 		return nil, nil, err
 	}
-	streamState, ok := state.(*ChatToResponsesStreamState)
+	streamState, ok := responsesWriter(state)
 	if !ok || streamState == nil {
 		return nil, nil, errors.New("OAI chat to OAI responses stream state is required")
 	}
@@ -958,7 +958,7 @@ func convertOAIChatStreamResponseToOAIResponses(_ context.Context, info convmeta
 }
 
 func finalizeOAIChatStreamResponseToOAIResponses(_ context.Context, _ convmeta.Meta, state any) ([]any, *dto.Usage, error) {
-	streamState, ok := state.(*ChatToResponsesStreamState)
+	streamState, ok := responsesWriter(state)
 	if !ok || streamState == nil {
 		return nil, nil, errors.New("OAI chat to OAI responses stream state is required")
 	}

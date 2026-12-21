@@ -58,6 +58,7 @@ func TestMain(m *testing.M) {
 		&SubscriptionOrder{},
 		&UserSubscription{},
 		&UserOAuthBinding{},
+		&RelayTurnKey{},
 		&PerfMetric{},
 		&SystemInstance{},
 		&SystemTask{},

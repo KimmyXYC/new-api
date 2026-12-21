@@ -161,9 +161,13 @@ func (s *Stream) HandleData(c *gin.Context, info *relaycommon.RelayInfo, data st
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
-		response, err := state.ConvertChunk(&claudeResponse)
+		results, err := service.ConvertStreamResponseChunk(c, info, state, &claudeResponse)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeBadResponseBody)
+		}
+		var response *dto.ChatCompletionsStreamResponse
+		if len(results) > 0 {
+			response = results[0].Value.(*dto.ChatCompletionsStreamResponse)
 		}
 
 		if !FormatClaudeResponseInfo(&claudeResponse, response, s.ClaudeResponseInfo) {
@@ -203,16 +207,19 @@ func (s *Stream) HandleData(c *gin.Context, info *relaycommon.RelayInfo, data st
 	return nil
 }
 
-func claudeToChatStreamState(info *relaycommon.RelayInfo) (*relayconvert.ClaudeToChatStreamState, error) {
+func claudeToChatStreamState(info *relaycommon.RelayInfo) (*relayconvert.ResponseStreamState, error) {
 	if info != nil && info.ClaudeToChatStreamState != nil {
-		state, ok := info.ClaudeToChatStreamState.(*relayconvert.ClaudeToChatStreamState)
+		state, ok := info.ClaudeToChatStreamState.(*relayconvert.ResponseStreamState)
 		if !ok || state == nil {
 			return nil, fmt.Errorf("invalid Claude-to-Chat stream state %T", info.ClaudeToChatStreamState)
 		}
 		return state, nil
 	}
 
-	state := relayconvert.NewClaudeToChatStreamState()
+	state, err := relayconvert.NewResponseStreamState(types.RelayFormatClaude, types.RelayFormatOpenAI, relayconvert.ResponseStreamOptions{Created: common.GetTimestamp()})
+	if err != nil {
+		return nil, err
+	}
 	if info != nil {
 		info.ClaudeToChatStreamState = state
 	}
@@ -439,7 +446,11 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	var responseData []byte
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
-		openaiResponse := ResponseClaude2OpenAI(&claudeResponse)
+		result, e := service.ConvertResponse(c, info, types.RelayFormatOpenAI, &claudeResponse)
+		if e != nil {
+			return types.NewError(e, types.ErrorCodeBadResponseBody)
+		}
+		openaiResponse := result.Value.(*dto.OpenAITextResponse)
 		openaiResponse.Usage = buildOpenAIStyleUsageFromClaudeUsage(claudeInfo.Usage)
 		responseData, err = common.Marshal(openaiResponse)
 		if err != nil {

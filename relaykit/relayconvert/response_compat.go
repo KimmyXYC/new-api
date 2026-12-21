@@ -9,6 +9,8 @@ import (
 	geminichat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/gemini_chat"
 	oaichat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_chat"
 	oairesponses "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_responses"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/translation"
+	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
 type ClaudeResponseInfo = claudemessages.ClaudeResponseInfo
@@ -36,11 +38,16 @@ func NormalizeCacheCreationSplit(totalTokens int, tokens5m int, tokens1h int) (i
 }
 
 func ResponseOpenAI2Claude(openAIResponse *dto.OpenAITextResponse, info convmeta.Meta) *dto.ClaudeResponse {
-	return oaichat.ResponseOpenAI2Claude(openAIResponse, info)
+	out, _, _ := compatResponse[dto.ClaudeResponse](info, types.RelayFormatClaude, openAIResponse)
+	return out
 }
 
 func StreamResponseOpenAI2Claude(openAIResponse *dto.ChatCompletionsStreamResponse, info convmeta.Meta) []*dto.ClaudeResponse {
-	return oaichat.StreamResponseOpenAI2Claude(openAIResponse, info)
+	out, _ := chatClaudeFrame(openAIResponse, info)
+	if len(out) > 0 && out[0].Type == "message_start" && (info == nil || info.GetSendResponseCount() == 0) {
+		return out[1:]
+	}
+	return out
 }
 
 func StopReasonClaudeToOpenAI(reason string) string {
@@ -48,7 +55,12 @@ func StopReasonClaudeToOpenAI(reason string) string {
 }
 
 func StreamResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.ChatCompletionsStreamResponse {
-	return claudemessages.StreamResponseClaude2OpenAI(claudeResponse)
+	if claudeResponse == nil {
+		return nil
+	}
+	v, _, _ := translation.Frame(nil, types.RelayFormatClaude, types.RelayFormatOpenAI, claudeResponse, sourceUsage(nil, claudeResponse))
+	out, _ := v.(*dto.ChatCompletionsStreamResponse)
+	return out
 }
 
 func NewClaudeToChatStreamState() *ClaudeToChatStreamState {
@@ -75,7 +87,7 @@ func (b *GeminiHostedStreamBridge) Finalize(state *ResponseStreamState) ([]ChatT
 		return nil, nil
 	}
 	for _, stepState := range state.stepStates {
-		if streamState, ok := stepState.(*ChatToResponsesStreamState); ok {
+		if streamState, ok := responsesWriter(stepState); ok {
 			return b.bridge.Finalize(streamState)
 		}
 	}
@@ -90,7 +102,7 @@ func (b *ClaudeHostedStreamBridge) Convert(response *dto.ClaudeResponse, state *
 		return nil, false, nil
 	}
 	for _, stepState := range state.stepStates {
-		if streamState, ok := stepState.(*ChatToResponsesStreamState); ok {
+		if streamState, ok := responsesWriter(stepState); ok {
 			return b.bridge.Convert(response, streamState)
 		}
 	}
@@ -98,7 +110,8 @@ func (b *ClaudeHostedStreamBridge) Convert(response *dto.ClaudeResponse, state *
 }
 
 func ResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.OpenAITextResponse {
-	return claudemessages.ResponseClaude2OpenAI(claudeResponse)
+	out, _, _ := compatResponse[dto.OpenAITextResponse](nil, types.RelayFormatOpenAI, claudeResponse)
+	return out
 }
 
 func UsageFromClaudeAPIUsage(usage *dto.ClaudeUsage) *dto.Usage {
@@ -126,11 +139,17 @@ func FinalizeClaudeStreamBillingUsage(claudeInfo *ClaudeResponseInfo) {
 }
 
 func ResponseOpenAI2Gemini(openAIResponse *dto.OpenAITextResponse, info convmeta.Meta) *dto.GeminiChatResponse {
-	return oaichat.ResponseOpenAI2Gemini(openAIResponse, info)
+	out, _, _ := compatResponse[dto.GeminiChatResponse](info, types.RelayFormatGemini, openAIResponse)
+	return out
 }
 
 func StreamResponseOpenAI2Gemini(openAIResponse *dto.ChatCompletionsStreamResponse, info convmeta.Meta) *dto.GeminiChatResponse {
-	return oaichat.StreamResponseOpenAI2Gemini(openAIResponse, info)
+	if openAIResponse == nil {
+		return nil
+	}
+	v, _, _ := translation.Frame(info, types.RelayFormatOpenAI, types.RelayFormatGemini, openAIResponse, sourceUsage(nil, openAIResponse))
+	out, _ := v.(*dto.GeminiChatResponse)
+	return out
 }
 
 func UsageFromGeminiMetadata(metadata *dto.GeminiUsageMetadata, fallbackPromptTokens int) *dto.Usage {
@@ -138,15 +157,29 @@ func UsageFromGeminiMetadata(metadata *dto.GeminiUsageMetadata, fallbackPromptTo
 }
 
 func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiChatResponse) *dto.OpenAITextResponse {
-	return geminichat.ResponseGeminiChat2OpenAI(id, created, response)
+	out, _, _ := compatResponse[dto.OpenAITextResponse](nil, types.RelayFormatOpenAI, response)
+	if out != nil {
+		out.Id = id
+		out.Created = created
+	}
+	return out
 }
 
 func StreamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*dto.ChatCompletionsStreamResponse, bool) {
-	return geminichat.StreamResponseGeminiChat2OpenAI(geminiResponse)
+	if geminiResponse == nil {
+		return nil, false
+	}
+	v, stop, _ := translation.Frame(nil, types.RelayFormatGemini, types.RelayFormatOpenAI, geminiResponse, sourceUsage(nil, geminiResponse))
+	out, _ := v.(*dto.ChatCompletionsStreamResponse)
+	return out, stop
 }
 
 func ChatCompletionsResponseToResponsesResponse(resp *dto.OpenAITextResponse, id string) (*dto.OpenAIResponsesResponse, *dto.Usage, error) {
-	return oaichat.ChatCompletionsResponseToResponsesResponse(resp, id)
+	out, u, err := compatResponse[dto.OpenAIResponsesResponse](nil, types.RelayFormatOpenAIResponses, resp)
+	if out != nil {
+		out.ID = id
+	}
+	return out, u, err
 }
 
 func ResponsesStatusFromChatFinishReason(finishReason string) (string, *dto.IncompleteDetails) {
@@ -174,7 +207,11 @@ func ResponsesFinishReasonFromStatus(resp *dto.OpenAIResponsesResponse) (string,
 }
 
 func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesResponse, id string) (*dto.OpenAITextResponse, *dto.Usage, error) {
-	return oairesponses.ResponsesResponseToChatCompletionsResponse(resp, id)
+	out, u, err := compatResponse[dto.OpenAITextResponse](nil, types.RelayFormatOpenAI, resp)
+	if out != nil {
+		out.Id = id
+	}
+	return out, u, err
 }
 
 func UsageFromResponsesUsage(src *dto.Usage) *dto.Usage {
