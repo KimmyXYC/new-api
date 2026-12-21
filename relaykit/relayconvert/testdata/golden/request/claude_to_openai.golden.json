@@ -1,0 +1,35 @@
+{
+  "model": "model",
+  "messages": [
+    {
+      "role": "system",
+      "content": "rules"
+    },
+    {
+      "role": "user",
+      "content": "question"
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "id1",
+          "type": "function",
+          "function": {
+            "name": "read",
+            "arguments": "{\"q\":\"x\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": "ok",
+      "name": "read",
+      "tool_call_id": "id1"
+    }
+  ],
+  "max_tokens": 100,
+  "temperature": 0
+}

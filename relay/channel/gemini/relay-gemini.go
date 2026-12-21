@@ -441,6 +441,10 @@ func isGeminiDownstreamStop(c *gin.Context, info *relaycommon.RelayInfo) bool {
 }
 
 func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	return translatedStream(c, info, resp)
+}
+
+func legacyGeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	id := helper.GetResponseID(c)
 	createAt := common.GetTimestamp()
 	finishReason := constant.FinishReasonStop
@@ -623,32 +627,22 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		}
 		return &usage, nil
 	}
-	fullTextResponse := responseGeminiChat2OpenAI(c, &geminiResponse)
-	fullTextResponse.Model = info.UpstreamModelName
 	usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
-
-	fullTextResponse.Usage = usage
-
-	switch info.RelayFormat {
-	case types.RelayFormatOpenAI:
-		responseBody, err = common.Marshal(fullTextResponse)
+	if info.RelayFormat != types.RelayFormatGemini {
+		result, e := service.ConvertResponse(c, info, info.RelayFormat, &geminiResponse)
+		if e != nil {
+			return nil, types.NewError(e, types.ErrorCodeBadResponseBody)
+		}
+		if chat, ok := result.Value.(*dto.OpenAITextResponse); ok {
+			chat.Id = helper.GetResponseID(c)
+			chat.Created = common.GetTimestamp()
+			chat.Usage = usage
+		}
+		responseBody, err = common.Marshal(result.Value)
 		if err != nil {
 			return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
-	case types.RelayFormatClaude:
-		convertResult, err := service.ConvertResponse(c, info, types.RelayFormatClaude, fullTextResponse)
-		if err != nil {
-			return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
-		}
-		claudeRespStr, err := common.Marshal(convertResult.Value)
-		if err != nil {
-			return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
-		}
-		responseBody = claudeRespStr
-	case types.RelayFormatGemini:
-		break
 	}
-
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	return &usage, nil

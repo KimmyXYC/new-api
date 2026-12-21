@@ -1,0 +1,40 @@
+{
+  "model": "upstream-model",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "question"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "id1",
+          "name": "read",
+          "input": {
+            "q": "x"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "content": "{\"result\":\"ok\"}",
+          "tool_use_id": "id1"
+        }
+      ]
+    }
+  ],
+  "max_tokens": 100,
+  "temperature": 0,
+  "stream": false
+}

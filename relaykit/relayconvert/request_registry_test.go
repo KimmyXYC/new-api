@@ -100,7 +100,6 @@ func TestRequestConverterRegistryListsSupportedTextConverters(t *testing.T) {
 		from           types.RelayFormat
 		to             types.RelayFormat
 		quality        RequestConverterQuality
-		stepConverters []string
 		advancedCustom bool
 	}{
 		{converter: ConverterClaudeMessagesToOpenAIChat, from: types.RelayFormatClaude, to: types.RelayFormatOpenAI, quality: RequestConverterQualityFair, advancedCustom: true},
@@ -114,10 +113,6 @@ func TestRequestConverterRegistryListsSupportedTextConverters(t *testing.T) {
 			from:      types.RelayFormatClaude,
 			to:        types.RelayFormatGemini,
 			quality:   RequestConverterQualityDiscouraged,
-			stepConverters: []string{
-				ConverterClaudeMessagesToOpenAIChat,
-				ConverterOpenAIChatToGeminiContent,
-			},
 		},
 		{
 			converter:      requestConverterClaudeToResponses,
@@ -131,20 +126,12 @@ func TestRequestConverterRegistryListsSupportedTextConverters(t *testing.T) {
 			from:      types.RelayFormatGemini,
 			to:        types.RelayFormatClaude,
 			quality:   RequestConverterQualityDiscouraged,
-			stepConverters: []string{
-				ConverterGeminiContentToOpenAIChat,
-				ConverterOpenAIChatToClaudeMessages,
-			},
 		},
 		{
-			converter: requestConverterGeminiToResponses,
-			from:      types.RelayFormatGemini,
-			to:        types.RelayFormatOpenAIResponses,
-			quality:   RequestConverterQualityFair,
-			stepConverters: []string{
-				ConverterGeminiContentToOpenAIChat,
-				ConverterOpenAIChatToOpenAIResponses,
-			},
+			converter:      requestConverterGeminiToResponses,
+			from:           types.RelayFormatGemini,
+			to:             types.RelayFormatOpenAIResponses,
+			quality:        RequestConverterQualityFair,
 			advancedCustom: true,
 		},
 		{
@@ -174,12 +161,8 @@ func TestRequestConverterRegistryListsSupportedTextConverters(t *testing.T) {
 			assert.Equal(t, tt.from, spec.From)
 			assert.Equal(t, tt.to, spec.To)
 			assert.Equal(t, tt.quality, spec.Quality)
-			assert.Equal(t, tt.stepConverters, spec.StepConverters)
-			if len(tt.stepConverters) == 0 {
-				assert.NotNil(t, spec.Convert)
-			} else {
-				assert.Nil(t, spec.Convert)
-			}
+			assert.Empty(t, spec.StepConverters)
+			assert.NotNil(t, spec.Convert)
 			assert.Equal(t, tt.advancedCustom, dto.IsAdvancedCustomConverterAllowed(tt.converter))
 		})
 	}

@@ -1,0 +1,28 @@
+{
+  "model": "upstream-model",
+  "input": [
+    {
+      "content": [
+        {
+          "text": "question",
+          "type": "input_text"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "arguments": "{\"q\":\"x\"}",
+      "call_id": "id1",
+      "name": "read",
+      "type": "function_call"
+    },
+    {
+      "call_id": "id1",
+      "output": "{\"result\":\"ok\"}",
+      "type": "function_call_output"
+    }
+  ],
+  "max_output_tokens": 100,
+  "stream": false,
+  "temperature": 0
+}

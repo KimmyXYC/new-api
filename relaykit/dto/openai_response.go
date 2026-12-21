@@ -87,6 +87,7 @@ type ChatCompletionsStreamResponseChoice struct {
 }
 
 type ChatCompletionsStreamResponseChoiceDelta struct {
+	ReasoningDetails json.RawMessage    `json:"reasoning_details,omitempty"`
 	Content          *string            `json:"content,omitempty"`
 	ReasoningContent *string            `json:"reasoning_content,omitempty"`
 	Reasoning        *string            `json:"reasoning,omitempty"`
@@ -425,6 +426,7 @@ type IncompleteDetails struct {
 }
 
 type ResponsesOutput struct {
+	EncryptedContent    string                          `json:"encrypted_content,omitempty"`
 	Type                string                          `json:"type"`
 	ID                  string                          `json:"id"`
 	Status              string                          `json:"status"`
