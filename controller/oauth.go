@@ -11,10 +11,12 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -520,6 +522,11 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 
 	// Use transaction to ensure user creation and OAuth binding are atomic
 	if genericProvider, ok := provider.(*oauth.GenericOAuthProvider); ok {
+		config := genericProvider.GetConfig()
+		group := config.DefaultGroup
+		if group != "" && ratio_setting.ContainsGroupRatio(group) {
+			user.Group = group
+		}
 		// Custom provider: create user and binding in a transaction
 		err := model.DB.Transaction(func(tx *gorm.DB) error {
 			// Create user
@@ -541,6 +548,15 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 		})
 		if err != nil {
 			return nil, nil, err
+		}
+
+		if group != "" && user.Group != group {
+			logger.LogWarn(c, common.LogText("[OAuth] Provider %d user %d: unknown default group %q, using %q", config.Id, user.Id, group, user.Group))
+		}
+		if planId := config.DefaultSubscriptionPlanId; planId != 0 {
+			if err := model.GrantOAuthSubscription(user, planId); err != nil {
+				logger.LogWarn(c, common.LogText("[OAuth] Provider %d user %d: failed to grant plan %d: %v", config.Id, user.Id, planId, err))
+			}
 		}
 
 		// Perform post-transaction tasks (logs, sidebar config, inviter rewards)
