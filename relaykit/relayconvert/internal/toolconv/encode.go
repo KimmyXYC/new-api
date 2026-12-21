@@ -325,6 +325,29 @@ func ResponsesToolNamespaces(set Set) map[string]string {
 	return namespaces
 }
 
+// ResponsesToolOriginalNames maps any disambiguated upstream function name
+// back to its original Responses tool name.
+func ResponsesToolOriginalNames(set Set) map[string]string {
+	if set.Source != types.RelayFormatOpenAIResponses {
+		return nil
+	}
+	var originals map[string]string
+	for _, definition := range set.Definitions {
+		if definition.Name == "" || definition.OriginalName == "" {
+			continue
+		}
+		expected := convmeta.NamespacedToolName(definition.Namespace, definition.OriginalName)
+		if definition.Name == expected {
+			continue
+		}
+		if originals == nil {
+			originals = make(map[string]string)
+		}
+		originals[definition.Name] = definition.OriginalName
+	}
+	return originals
+}
+
 // responsesCustomTools selects, by definition index, the Responses custom
 // tools that the upstream receives as functions. A nil entry marks a custom
 // tool that was dropped with a diagnostic; indexes without an entry fall back

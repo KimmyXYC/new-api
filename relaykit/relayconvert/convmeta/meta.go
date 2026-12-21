@@ -102,6 +102,9 @@ type ResponsesToolState struct {
 	// Namespaces maps an upstream function name to the Responses tool
 	// namespace it was flattened from; see NamespacedToolName.
 	Namespaces map[string]string
+	// OriginalNames maps a disambiguated upstream function name back to its
+	// original Responses tool name when flattening caused a collision.
+	OriginalNames map[string]string
 }
 
 // CustomToolInputArgument is the single function argument that carries a
@@ -139,8 +142,11 @@ func (s *ResponsesToolState) ResponsesToolName(upstreamName string) (string, str
 	if s == nil {
 		return "", upstreamName
 	}
-	namespace, ok := s.Namespaces[upstreamName]
-	if !ok {
+	namespace, hasNS := s.Namespaces[upstreamName]
+	if orig, ok := s.OriginalNames[upstreamName]; ok {
+		return namespace, orig
+	}
+	if !hasNS {
 		return "", upstreamName
 	}
 	return namespace, strings.TrimPrefix(upstreamName, namespace+"__")

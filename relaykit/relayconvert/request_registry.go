@@ -312,10 +312,11 @@ func executeRequestSteps(c context.Context, info convmeta.Meta, from types.Relay
 func responsesToolState(tools toolconv.Set) *convmeta.ResponsesToolState {
 	names := toolconv.ResponsesCustomToolNames(tools)
 	namespaces := toolconv.ResponsesToolNamespaces(tools)
-	if len(names) == 0 && len(namespaces) == 0 {
+	originals := toolconv.ResponsesToolOriginalNames(tools)
+	if len(names) == 0 && len(namespaces) == 0 && len(originals) == 0 {
 		return nil
 	}
-	return &convmeta.ResponsesToolState{CustomToolNames: names, Namespaces: namespaces}
+	return &convmeta.ResponsesToolState{CustomToolNames: names, Namespaces: namespaces, OriginalNames: originals}
 }
 
 func expandRequestConverterSteps(spec RequestConverterSpec) ([]RequestConverterSpec, error) {

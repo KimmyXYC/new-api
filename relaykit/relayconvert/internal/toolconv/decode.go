@@ -231,10 +231,36 @@ func extractOpenAIResponsesRequest(request any) (any, Set, error) {
 		}
 		name := definition.Name
 		_, duplicate := seenNames[name]
-		if definition.Namespace != "" && name != "" && duplicate {
-			set.Diagnostics = append(set.Diagnostics, semanticLoss("tools", "namespaced_tool_dropped",
-				fmt.Sprintf("tool %q from namespace %q shares its flattened name with another tool and was omitted", name, definition.Namespace)))
-			continue
+		if name != "" && duplicate {
+			if definition.OriginalName == "" {
+				definition.OriginalName = name
+			}
+			unique := name
+			for suffix := 2; ; suffix++ {
+				candidate := fmt.Sprintf("%s_%d", name, suffix)
+				if _, taken := seenNames[candidate]; !taken {
+					unique = candidate
+					break
+				}
+			}
+			definition.Name = unique
+			if definition.Function != nil {
+				fn := *definition.Function
+				fn.Name = unique
+				definition.Function = &fn
+			}
+			if len(definition.Raw) > 0 {
+				var rawTool map[string]any
+				if err := kitutil.Unmarshal(definition.Raw, &rawTool); err == nil {
+					rawTool["name"] = unique
+					if updated, err := rawJSON(rawTool); err == nil {
+						definition.Raw = updated
+					}
+				}
+			}
+			set.Diagnostics = append(set.Diagnostics, presentationLoss("tools", "tool_name_disambiguated",
+				fmt.Sprintf("tool %q collided with another tool name and was sent as %q", name, unique)))
+			name = unique
 		}
 		if name != "" {
 			seenNames[name] = struct{}{}
@@ -345,6 +371,7 @@ func decodeOpenAIResponsesDefinitions(raw json.RawMessage) ([]Definition, error)
 			return nil, fmt.Errorf("namespace %q tools[%d]: %w", namespaceName, index, err)
 		}
 		definition.Namespace = namespaceName
+		definition.OriginalName = name
 		if definition.Name == "" {
 			definition.Name = kitutil.Interface2String(tool["name"])
 		}
