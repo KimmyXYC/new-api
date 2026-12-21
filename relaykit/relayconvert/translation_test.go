@@ -361,9 +361,14 @@ func TestTranslationEdgeCasesAndBillingProvenance(t *testing.T) {
 		res, err := ConvertRequest(nil, info, types.RelayFormatClaude, req)
 		require.NoError(t, err)
 		out := res.Value.(*dto.ClaudeRequest)
-		require.Len(t, out.Messages, 2)
+		// Empty assistant turns are dropped and the two resulting adjacent user turns merge into one.
+		require.Len(t, out.Messages, 1)
 		assert.Equal(t, "user", out.Messages[0].Role)
-		assert.Equal(t, "user", out.Messages[1].Role)
+		blocks, ok := out.Messages[0].Content.([]dto.ClaudeMediaMessage)
+		require.True(t, ok)
+		require.Len(t, blocks, 2)
+		assert.Equal(t, "hi", blocks[0].GetText())
+		assert.Equal(t, "follow up", blocks[1].GetText())
 		wire, err := kitutil.Marshal(out)
 		require.NoError(t, err)
 		assert.NotContains(t, string(wire), thinking)
@@ -532,11 +537,19 @@ func TestGeminiToolAndResponseSchemaCompatibility(t *testing.T) {
 		}
 	})
 
-	t.Run("keeps OpenAPI-compatible strict schema on parameters", func(t *testing.T) {
-		decl, diags := convertTool(t, true, `{"type":"object","properties":{"city":{"type":"string","format":"date-time"}},"required":["city"],"additionalProperties":false}`)
+	t.Run("routes all schemas to parametersJsonSchema when supported and cleans for v1", func(t *testing.T) {
+		const simpleStrict = `{"type":"object","properties":{"city":{"type":"string","format":"date-time"}},"required":["city"],"additionalProperties":false}`
+		decl, diags := convertTool(t, true, simpleStrict)
 		assert.Empty(t, diags)
-		assert.NotContains(t, decl, "parametersJsonSchema")
-		assert.Contains(t, decl, "parameters")
+		assert.NotContains(t, decl, "parameters")
+		raw, err := kitutil.Marshal(decl["parametersJsonSchema"])
+		require.NoError(t, err)
+		assert.JSONEq(t, simpleStrict, string(raw))
+
+		declV1, diagsV1 := convertTool(t, false, simpleStrict)
+		assert.Empty(t, diagsV1)
+		assert.NotContains(t, declV1, "parametersJsonSchema")
+		assert.Contains(t, declV1, "parameters")
 	})
 
 	t.Run("fallback parameters cleaning eliminates typeless null branches and invalid fields", func(t *testing.T) {
@@ -602,5 +615,229 @@ func TestGeminiToolAndResponseSchemaCompatibility(t *testing.T) {
 		assert.Equal(t, "application/json", g.ResponseMimeType)
 		assert.JSONEq(t, `{"type":"object","properties":{"value":{"anyOf":[{"type":"string"},{"type":"null"}]}}}`, string(g.ResponseJsonSchema))
 		assert.Nil(t, g.ResponseSchema)
+	})
+}
+
+func TestFlowayParityExtensions(t *testing.T) {
+	t.Run("tool namespace collision disambiguates and restores original name", func(t *testing.T) {
+		info := &convmeta.Values{ChannelMetaAttached: true, UpstreamModelName: "gpt-test"}
+		req := &dto.OpenAIResponsesRequest{
+			Model: "gpt-test",
+			Input: []byte(`"call mcp"`),
+			Tools: []byte(`[
+				{"type":"function","name":"mcp__read","parameters":{"type":"object","properties":{"a":{"type":"string"}}}},
+				{"type":"namespace","name":"mcp","tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]}
+			]`),
+		}
+		res, err := ConvertRequest(nil, info, types.RelayFormatOpenAI, req)
+		require.NoError(t, err)
+		chatReq := res.Value.(*dto.GeneralOpenAIRequest)
+		require.Len(t, chatReq.Tools, 2)
+		assert.Equal(t, "mcp__read", chatReq.Tools[0].Function.Name)
+		assert.Equal(t, "mcp__read_2", chatReq.Tools[1].Function.Name)
+		require.NotNil(t, info.ResponsesTools)
+		ns, orig := info.ResponsesTools.ResponsesToolName("mcp__read_2")
+		assert.Equal(t, "mcp", ns)
+		assert.Equal(t, "read", orig)
+
+		// Response side restores original namespace and name.
+		chatResp := &dto.OpenAITextResponse{
+			Id:    "chatcmpl-1",
+			Model: "gpt-test",
+			Choices: []dto.OpenAITextResponseChoice{{
+				Index:        0,
+				FinishReason: "tool_calls",
+				Message: dto.Message{
+					Role:      "assistant",
+					ToolCalls: []byte(`[{"id":"call_1","type":"function","function":{"name":"mcp__read_2","arguments":"{\"path\":\"a.txt\"}"}}]`),
+				},
+			}},
+		}
+		respRes, err := ConvertResponse(nil, info, types.RelayFormatOpenAIResponses, chatResp)
+		require.NoError(t, err)
+		out := respRes.Value.(*dto.OpenAIResponsesResponse)
+		require.Len(t, out.Output, 1)
+		assert.Equal(t, "mcp", out.Output[0].Namespace)
+		assert.Equal(t, "read", out.Output[0].Name)
+	})
+
+	t.Run("tool_result is_error and multimodal content across claude gemini responses chat", func(t *testing.T) {
+		isErr := true
+		claudeReq := &dto.ClaudeRequest{
+			Model:     "gemini-3-pro",
+			MaxTokens: kitutil.GetPointer(uint(100)),
+			Messages: []dto.ClaudeMessage{
+				{Role: "user", Content: "inspect"},
+				{Role: "assistant", Content: []dto.ClaudeMediaMessage{{Type: "tool_use", Id: "call_1", Name: "snap", Input: map[string]any{}}}},
+				{Role: "user", Content: []dto.ClaudeMediaMessage{{
+					Type:      "tool_result",
+					ToolUseId: "call_1",
+					IsError:   &isErr,
+					Content: []any{
+						map[string]any{"type": "text", "text": "boom"},
+						map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}},
+					},
+				}}},
+			},
+		}
+		// Claude -> Gemini 3 embeds inline media in functionResponse.parts and wraps error.
+		gInfo := &convmeta.Values{ChannelMetaAttached: true, UpstreamModelName: "gemini-3-pro"}
+		gRes, err := ConvertRequest(nil, gInfo, types.RelayFormatGemini, claudeReq)
+		require.NoError(t, err)
+		gReq := gRes.Value.(*dto.GeminiChatRequest)
+		require.Len(t, gReq.Contents, 3)
+		fnResp := gReq.Contents[2].Parts[0].FunctionResponse
+		require.NotNil(t, fnResp)
+		assert.Equal(t, "boom", fnResp.Response["error"])
+		assert.Contains(t, string(fnResp.Parts), "aGVsbG8=")
+
+		// Gemini -> Claude preserves is_error and multimodal tool_result blocks.
+		cRes, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatClaude, gReq)
+		require.NoError(t, err)
+		cReq := cRes.Value.(*dto.ClaudeRequest)
+		cBlocks := cReq.Messages[2].Content.([]dto.ClaudeMediaMessage)
+		require.Len(t, cBlocks, 1)
+		require.NotNil(t, cBlocks[0].IsError)
+		assert.True(t, *cBlocks[0].IsError)
+		inner, ok := cBlocks[0].Content.([]dto.ClaudeMediaMessage)
+		require.True(t, ok)
+		require.Len(t, inner, 2)
+		assert.Equal(t, "image", inner[1].Type)
+
+		// Claude -> Responses preserves incomplete status for is_error.
+		rRes, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatOpenAIResponses, claudeReq)
+		require.NoError(t, err)
+		rReq := rRes.Value.(*dto.OpenAIResponsesRequest)
+		assert.Contains(t, string(rReq.Input), `"status":"incomplete"`)
+	})
+
+	t.Run("parallel tool results merge for claude and mid-conversation developer keeps order", func(t *testing.T) {
+		req := &dto.GeneralOpenAIRequest{
+			Model:     "claude-test",
+			MaxTokens: kitutil.GetPointer(uint(100)),
+			Messages: []dto.Message{
+				{Role: "system", Content: "top rule"},
+				{Role: "user", Content: "run two"},
+				{Role: "assistant", ToolCalls: []byte(`[{"id":"c1","type":"function","function":{"name":"a","arguments":"{}"}},{"id":"c2","type":"function","function":{"name":"b","arguments":"{}"}}]`)},
+				{Role: "tool", ToolCallId: "c1", Content: "r1"},
+				{Role: "tool", ToolCallId: "c2", Content: "r2"},
+				{Role: "developer", Content: "mid instruction"},
+			},
+		}
+		// To Claude: parallel tool results merge into one user turn; mid developer stays after tools as user turn (not hoisted to top system).
+		cRes, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatClaude, req)
+		require.NoError(t, err)
+		cReq := cRes.Value.(*dto.ClaudeRequest)
+		sysBlocks := cReq.System.([]dto.ClaudeMediaMessage)
+		require.Len(t, sysBlocks, 1)
+		assert.Equal(t, "top rule", sysBlocks[0].GetText())
+		require.Len(t, cReq.Messages, 4)
+		toolBlocks := cReq.Messages[2].Content.([]dto.ClaudeMediaMessage)
+		require.Len(t, toolBlocks, 2)
+		assert.Equal(t, "tool_result", toolBlocks[0].Type)
+		assert.Equal(t, "tool_result", toolBlocks[1].Type)
+		midBlocks := cReq.Messages[3].Content.([]dto.ClaudeMediaMessage)
+		assert.Equal(t, "mid instruction", midBlocks[0].GetText())
+
+		// To Responses: mid developer stays role=developer in input.
+		rRes, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatOpenAIResponses, req)
+		require.NoError(t, err)
+		rReq := rRes.Value.(*dto.OpenAIResponsesRequest)
+		assert.Equal(t, `"top rule"`, string(rReq.Instructions))
+		assert.Contains(t, string(rReq.Input), `"role":"developer"`)
+	})
+
+	t.Run("document text source, input_audio, file_id, refusal, and cache_control", func(t *testing.T) {
+		cc := []byte(`{"type":"ephemeral"}`)
+		claudeReq := &dto.ClaudeRequest{
+			Model:     "claude-test",
+			MaxTokens: kitutil.GetPointer(uint(100)),
+			System:    []dto.ClaudeMediaMessage{{Type: "text", Text: kitutil.GetPointer("cached sys"), CacheControl: cc}},
+			Messages: []dto.ClaudeMessage{{
+				Role: "user",
+				Content: []dto.ClaudeMediaMessage{
+					{Type: "document", Title: "Notes", Source: &dto.ClaudeMessageSource{Type: "text", MediaType: "text/plain", Data: "body text"}, CacheControl: cc},
+				},
+			}},
+		}
+		// Claude -> Chat preserves document text cleanly and carries cache_control.
+		chatRes, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatOpenAI, claudeReq)
+		require.NoError(t, err)
+		chatReq := chatRes.Value.(*dto.GeneralOpenAIRequest)
+		require.Len(t, chatReq.Messages, 2)
+		userParts := chatReq.Messages[1].ParseContent()
+		require.Len(t, userParts, 1)
+		assert.Equal(t, "<document title=\"Notes\">\nbody text\n</document>", userParts[0].Text)
+		assert.JSONEq(t, `{"type":"ephemeral"}`, string(userParts[0].CacheControl))
+
+		// Chat with cache_control, input_audio, file_id, and refusal -> Responses & Claude.
+		refusalText := "cannot comply"
+		richChat := &dto.GeneralOpenAIRequest{
+			Model:     "gpt-test",
+			MaxTokens: kitutil.GetPointer(uint(100)),
+			Messages: []dto.Message{
+				{Role: "system", Content: []dto.MediaContent{{Type: "text", Text: "sys", CacheControl: cc}}},
+				{Role: "user", Content: []dto.MediaContent{
+					{Type: "text", Text: "listen", CacheControl: cc},
+					{Type: dto.ContentTypeInputAudio, InputAudio: &dto.MessageInputAudio{Data: "UklGRg==", Format: "wav"}},
+					{Type: dto.ContentTypeFile, File: &dto.MessageFile{FileId: "file-123", FileName: "spec.pdf"}},
+				}},
+				{Role: "assistant", Refusal: &refusalText},
+			},
+		}
+		respRes, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatOpenAIResponses, richChat)
+		require.NoError(t, err)
+		respWire := string(respRes.Value.(*dto.OpenAIResponsesRequest).Input)
+		assert.Contains(t, respWire, `"type":"input_audio"`)
+		assert.Contains(t, respWire, `"file_id":"file-123"`)
+		assert.Contains(t, respWire, `"filename":"spec.pdf"`)
+		assert.Contains(t, respWire, `"type":"refusal"`)
+		assert.Contains(t, respWire, "cannot comply")
+
+		claudeRes, err := ConvertRequest(nil, goldenInfo(), types.RelayFormatClaude, richChat)
+		require.NoError(t, err)
+		claudeOut := claudeRes.Value.(*dto.ClaudeRequest)
+		claudeWire, err := kitutil.Marshal(claudeOut)
+		require.NoError(t, err)
+		assert.Contains(t, string(claudeWire), `"cache_control":{"type":"ephemeral"}`)
+		assert.Contains(t, string(claudeWire), "cannot comply")
+	})
+
+	t.Run("sidecar recovers native server tool blocks across turns", func(t *testing.T) {
+		key := func() ([]byte, error) { return bytes.Repeat([]byte{9}, 32), nil }
+		info := &convmeta.Values{ChannelMetaAttached: true, UpstreamModelName: "claude-test", Options: &convmeta.Options{TurnKey: key}}
+
+		nativeClaude := claudeStreamChunk(`{
+			"type":"message",
+			"role":"assistant",
+			"content":[
+				{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{"query":"weather"}},
+				{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[{"type":"web_search_result","url":"https://example.com","title":"Sunny"}]},
+				{"type":"text","text":"It is sunny."}
+			],
+			"stop_reason":"end_turn"
+		}`)
+		resp, err := ConvertResponse(nil, info, types.RelayFormatOpenAI, nativeClaude)
+		require.NoError(t, err)
+		msg := resp.Value.(*dto.OpenAITextResponse).Choices[0].Message
+		require.Contains(t, string(msg.ReasoningDetails), "TkFU")
+
+		nextReq := &dto.GeneralOpenAIRequest{
+			Model:     "claude-test",
+			MaxTokens: kitutil.GetPointer(uint(100)),
+			Messages: []dto.Message{
+				{Role: "user", Content: "weather?"},
+				msg,
+				{Role: "user", Content: "tomorrow?"},
+			},
+		}
+		out, err := ConvertRequest(nil, info, types.RelayFormatClaude, nextReq)
+		require.NoError(t, err)
+		wire, err := kitutil.Marshal(out.Value)
+		require.NoError(t, err)
+		assert.NotContains(t, string(wire), "TkFU")
+		assert.Contains(t, string(wire), `"type":"server_tool_use"`)
+		assert.Contains(t, string(wire), `"type":"web_search_tool_result"`)
+		assert.Contains(t, string(wire), "It is sunny.")
 	})
 }

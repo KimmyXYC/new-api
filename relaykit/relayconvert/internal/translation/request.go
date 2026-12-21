@@ -28,6 +28,7 @@ type request struct {
 	limit             *uint
 	stops             []string
 	system            string
+	systemBlocks      []part
 	turns             []turn
 	intent            reasoning.Intent
 	schema            json.RawMessage
@@ -71,6 +72,16 @@ func (r *request) readResponses(input json.RawMessage) error {
 						return err
 					}
 					for _, b := range blocks {
+						if b.Type == "refusal" {
+							refusal := b.Refusal
+							if refusal == "" {
+								refusal = b.Text
+							}
+							if refusal != "" {
+								t.add(part{kind: "refusal", text: refusal})
+							}
+							continue
+						}
 						t.add(part{kind: "text", text: b.Text})
 					}
 				} else {
@@ -81,7 +92,11 @@ func (r *request) readResponses(input json.RawMessage) error {
 			t.role = "user"
 			var out any
 			_ = kitutil.Unmarshal(item["output"], &out)
-			t.add(part{kind: "result", id: str(item["call_id"]), args: out})
+			resPart := part{kind: "result", id: str(item["call_id"]), args: out, isError: str(item["status"]) == "incomplete"}
+			if kind == "custom_tool_call_output" {
+				resPart.custom = "custom"
+			}
+			t.add(resPart)
 		default:
 			if kind == "custom_tool_call" && str(item["name"]) == "" {
 				return fmt.Errorf("custom_tool_call item is missing name")
@@ -128,9 +143,9 @@ func read(ctx context.Context, info convmeta.Meta, in any) (request, error) {
 					t.parts = nil
 					for _, b := range m.ParseContent() {
 						if b.Type == "text" {
-							t.add(part{kind: "text", text: b.Text})
+							t.add(part{kind: "text", text: b.Text, cacheControl: b.CacheControl})
 						} else {
-							t.add(part{kind: "attachment", args: b})
+							t.add(part{kind: "attachment", args: b, cacheControl: b.CacheControl})
 						}
 					}
 					for _, p := range calls {
@@ -164,6 +179,12 @@ func read(ctx context.Context, info convmeta.Meta, in any) (request, error) {
 			var t turn
 			t.claude(v.ParseSystem())
 			r.system = t.text("text")
+			for _, p := range t.parts {
+				if len(p.cacheControl) > 0 {
+					r.systemBlocks = t.parts
+					break
+				}
+			}
 		}
 		for _, m := range v.Messages {
 			t := turn{role: m.Role}
@@ -318,6 +339,10 @@ func (t turn) asGemini(ctx context.Context, info convmeta.Meta, restored bool) (
 			b.Text = p.text
 		case "text":
 			b.Text = p.text
+		case "refusal":
+			b.Text = p.text
+		case "doc_text":
+			b.Text = formatDocText(p)
 		case "call":
 			b.FunctionCall = &dto.FunctionCall{ID: p.id, FunctionName: p.name, Arguments: p.args}
 			gemini.AttachFunctionCallThoughtSignature(convmeta.OptionsOf(info), &b)
@@ -329,21 +354,69 @@ func (t turn) asGemini(ctx context.Context, info convmeta.Meta, restored bool) (
 			c.Parts = append(c.Parts, parts...)
 			continue
 		case "result":
-			if _, ok := p.args.([]any); ok {
-				model := convmeta.UpstreamModelName(info)
-				b, extra, err := oairesponses.GeminiResult(ctx, map[string]any{"call_id": p.id, "output": p.args}, map[string]string{p.id: p.name}, !strings.HasPrefix(model, "gemini-1.") && !strings.HasPrefix(model, "gemini-2."))
+			model := convmeta.UpstreamModelName(info)
+			embedMedia := !strings.HasPrefix(model, "gemini-1.") && !strings.HasPrefix(model, "gemini-2.")
+			if items, ok := p.args.([]any); ok && isResponsesToolOutputItems(items) {
+				resPart, extra, err := oairesponses.GeminiResult(ctx, map[string]any{"call_id": p.id, "output": p.args}, map[string]string{p.id: p.name}, embedMedia)
 				if err != nil {
 					return c, err
 				}
-				c.Parts = append(c.Parts, b)
+				if p.isError && resPart.FunctionResponse != nil {
+					resPart.FunctionResponse.Response = wrapGeminiErrorResponse(resPart.FunctionResponse.Response)
+				}
+				c.Parts = append(c.Parts, resPart)
 				c.Parts = append(c.Parts, extra...)
 				continue
 			}
-			data, ok := p.args.(map[string]any)
-			if !ok {
+			var texts []string
+			var inlineParts []dto.GeminiPart
+			var liftedParts []dto.GeminiPart
+			if len(p.resultMedia) > 0 {
+				for _, mp := range p.resultMedia {
+					if mp.media != nil {
+						inlineParts = append(inlineParts, dto.GeminiPart{InlineData: mp.media})
+					} else if mp.file != nil {
+						liftedParts = append(liftedParts, dto.GeminiPart{FileData: mp.file})
+					}
+				}
+			}
+			var data map[string]any
+			if items, ok := p.args.([]any); ok {
+				extractedTexts, extractedInline, extractedLifted, err := extractMultimodalToolResultForGemini(ctx, items)
+				if err != nil {
+					return c, err
+				}
+				texts = append(texts, extractedTexts...)
+				inlineParts = append(inlineParts, extractedInline...)
+				liftedParts = append(liftedParts, extractedLifted...)
+				joined := strings.Join(texts, "\n")
+				if joined != "" {
+					data = map[string]any{"content": joined}
+				} else {
+					data = map[string]any{"content": ""}
+				}
+			} else if existing, ok := p.args.(map[string]any); ok {
+				data = existing
+			} else {
 				data = map[string]any{"content": p.args}
 			}
+			if p.isError {
+				data = wrapGeminiErrorResponse(data)
+			}
 			b.FunctionResponse = &dto.GeminiFunctionResponse{Name: p.name, ID: raw(p.id), Response: data}
+			if len(inlineParts) > 0 {
+				if embedMedia {
+					b.FunctionResponse.Parts = raw(inlineParts)
+				} else {
+					liftedParts = append(inlineParts, liftedParts...)
+				}
+			}
+			if restored && p.signature != "" {
+				b.ThoughtSignature = raw(p.signature)
+			}
+			c.Parts = append(c.Parts, b)
+			c.Parts = append(c.Parts, liftedParts...)
+			continue
 		case "media":
 			b.InlineData, b.FileData = p.media, p.file
 			if p.file != nil && strings.HasPrefix(p.file.FileUri, "http") {
@@ -371,10 +444,31 @@ func (t turn) asGemini(ctx context.Context, info convmeta.Meta, restored bool) (
 func (t turn) asClaude(restored bool) []dto.ClaudeMediaMessage {
 	var result []dto.ClaudeMediaMessage
 	for _, p := range t.parts {
-		b := dto.ClaudeMediaMessage{Type: p.kind}
+		b := dto.ClaudeMediaMessage{Type: p.kind, CacheControl: p.cacheControl}
 		switch p.kind {
 		case "text":
 			b.SetText(p.text)
+			b.Citations = p.citations
+		case "refusal":
+			b.Type = "text"
+			b.SetText(p.text)
+		case "doc_text":
+			b.Type = "document"
+			mediaType := p.custom
+			if mediaType == "" {
+				mediaType = "text/plain"
+			}
+			b.Source = &dto.ClaudeMessageSource{Type: "text", MediaType: mediaType, Data: p.text}
+			b.Title = p.docTitle
+			b.Context = p.docContext
+			b.Citations = p.citations
+		case "native_block":
+			if !restored || len(p.raw) == 0 {
+				continue
+			}
+			if err := kitutil.Unmarshal(p.raw, &b); err != nil {
+				continue
+			}
 		case "thinking":
 			if !restored {
 				continue
@@ -390,7 +484,20 @@ func (t turn) asClaude(restored bool) []dto.ClaudeMediaMessage {
 			b.Type, b.Id, b.Name, b.Input = "tool_use", p.id, p.name, p.args
 		case "result":
 			b.Type, b.ToolUseId, b.Content = "tool_result", p.id, p.args
-			if _, ok := p.args.(map[string]any); ok {
+			if p.isError {
+				v := true
+				b.IsError = &v
+			}
+			if len(p.resultMedia) > 0 {
+				var blocks []dto.ClaudeMediaMessage
+				if text := toolResultText(p.args); text != "" {
+					tb := dto.ClaudeMediaMessage{Type: "text"}
+					tb.SetText(text)
+					blocks = append(blocks, tb)
+				}
+				blocks = append(blocks, turn{parts: p.resultMedia}.asClaude(false)...)
+				b.Content = blocks
+			} else if _, ok := p.args.(map[string]any); ok {
 				b.Content = string(raw(p.args))
 			}
 		case "media":
@@ -400,6 +507,7 @@ func (t turn) asClaude(restored bool) []dto.ClaudeMediaMessage {
 				if reason != "" {
 					continue
 				}
+				b.CacheControl = p.cacheControl
 			} else if p.file != nil {
 				b.Type = "document"
 				if strings.HasPrefix(p.file.MimeType, "image/") {
@@ -407,6 +515,9 @@ func (t turn) asClaude(restored bool) []dto.ClaudeMediaMessage {
 				}
 				b.Source = &dto.ClaudeMessageSource{Type: "url", Url: p.file.FileUri}
 			}
+			b.Title = p.docTitle
+			b.Context = p.docContext
+			b.Citations = p.citations
 		default:
 			continue
 		}
@@ -418,11 +529,19 @@ func (t turn) items() ([]any, error) {
 	var items []any
 	var message map[string]any
 	for _, p := range t.parts {
-		if p.kind != "text" && p.kind != "media" {
+		if p.kind != "text" && p.kind != "media" && p.kind != "doc_text" && p.kind != "file_ref" && p.kind != "refusal" {
 			message = nil
 		}
 		var contentBlock map[string]any
 		switch p.kind {
+		case "native_block":
+			if !t.restored || len(p.raw) == 0 {
+				continue
+			}
+			var native any
+			if err := kitutil.Unmarshal(p.raw, &native); err == nil && native != nil {
+				items = append(items, native)
+			}
 		case "encrypted":
 			if !t.restored {
 				continue
@@ -434,41 +553,59 @@ func (t turn) items() ([]any, error) {
 				kind = "output_text"
 			}
 			contentBlock = map[string]any{"type": kind, "text": p.text}
+		case "refusal":
+			contentBlock = map[string]any{"type": "refusal", "refusal": p.text}
+		case "doc_text":
+			kind := "input_text"
+			if t.role == "assistant" {
+				kind = "output_text"
+			}
+			contentBlock = map[string]any{"type": kind, "text": formatDocText(p)}
+		case "file_ref":
+			block := map[string]any{"type": "input_file", "file_id": p.id}
+			if p.name != "" {
+				block["filename"] = p.name
+			}
+			contentBlock = block
 		case "call":
 			items = append(items, map[string]any{"type": "function_call", "call_id": p.id, "name": p.name, "arguments": string(raw(p.args))})
 		case "result":
 			out := p.args
-			switch a := p.args.(type) {
-			case []any, []dto.ClaudeMediaMessage:
-				var err error
-				out, err = claudemessages.ToolOutput(a)
-				if err != nil {
-					return nil, err
+			if len(p.resultMedia) > 0 {
+				var blocks []any
+				if text := toolResultText(p.args); text != "" {
+					blocks = append(blocks, map[string]any{"type": "input_text", "text": text})
 				}
-			case string:
-			default:
-				out = string(raw(p.args))
-			}
-			items = append(items, map[string]any{"type": "function_call_output", "call_id": p.id, "output": out})
-		case "media":
-			var url, mime string
-			if p.media != nil {
-				mime = p.media.MimeType
-				url = "data:" + mime + ";base64," + p.media.Data
+				for _, mp := range p.resultMedia {
+					if block := mediaToResponsesBlock(mp); block != nil {
+						blocks = append(blocks, block)
+					}
+				}
+				out = blocks
 			} else {
-				url, mime = p.file.FileUri, p.file.MimeType
-			}
-			block := map[string]any{"type": "input_image", "image_url": url, "detail": "auto"}
-			if p.detail != "" {
-				block["detail"] = p.detail
-			}
-			if !strings.HasPrefix(mime, "image/") {
-				block = map[string]any{"type": "input_file", "file_data": url}
-				if p.file != nil {
-					block = map[string]any{"type": "input_file", "file_url": url}
+				switch a := p.args.(type) {
+				case []any, []dto.ClaudeMediaMessage:
+					var err error
+					out, err = claudemessages.ToolOutput(a)
+					if err != nil {
+						return nil, err
+					}
+				case string:
+				default:
+					out = string(raw(p.args))
 				}
 			}
-			contentBlock = block
+			itemType := "function_call_output"
+			if p.custom == "custom" {
+				itemType = "custom_tool_call_output"
+			}
+			item := map[string]any{"type": itemType, "call_id": p.id, "output": out}
+			if p.isError {
+				item["status"] = "incomplete"
+			}
+			items = append(items, item)
+		case "media":
+			contentBlock = mediaToResponsesBlock(p)
 		}
 		if contentBlock != nil {
 			if message == nil {
@@ -479,4 +616,146 @@ func (t turn) items() ([]any, error) {
 		}
 	}
 	return items, nil
+}
+
+func mediaToResponsesBlock(p part) map[string]any {
+	var url, mime string
+	if p.media != nil {
+		mime = p.media.MimeType
+		if strings.HasPrefix(strings.ToLower(mime), "audio/") {
+			return map[string]any{"type": "input_audio", "input_audio": map[string]any{"data": p.media.Data, "format": audioFormatFromMime(mime)}}
+		}
+		url = "data:" + mime + ";base64," + p.media.Data
+	} else if p.file != nil {
+		url, mime = p.file.FileUri, p.file.MimeType
+	} else {
+		return nil
+	}
+	if strings.HasPrefix(mime, "image/") {
+		block := map[string]any{"type": "input_image", "image_url": url, "detail": "auto"}
+		if p.detail != "" {
+			block["detail"] = p.detail
+		}
+		return block
+	}
+	block := map[string]any{"type": "input_file", "file_data": url}
+	if p.file != nil {
+		block = map[string]any{"type": "input_file", "file_url": url}
+	}
+	if p.name != "" {
+		block["filename"] = p.name
+	}
+	return block
+}
+
+func toolResultText(args any) string {
+	switch v := args.(type) {
+	case string:
+		return v
+	case map[string]any:
+		if len(v) == 0 {
+			return ""
+		}
+		return string(raw(v))
+	case nil:
+		return ""
+	default:
+		return string(raw(v))
+	}
+}
+
+func wrapGeminiErrorResponse(data map[string]any) map[string]any {
+	if data == nil {
+		return map[string]any{"error": ""}
+	}
+	if _, hasErr := data["error"]; hasErr {
+		return data
+	}
+	if len(data) == 1 && data["content"] != nil {
+		return map[string]any{"error": data["content"]}
+	}
+	return map[string]any{"error": data}
+}
+
+func isResponsesToolOutputItems(items []any) bool {
+	for _, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch m["type"] {
+		case "input_text", "input_image", "input_file":
+			return true
+		case "image", "document", "image_url", "input_audio", "file":
+			return false
+		}
+	}
+	return true
+}
+
+func extractMultimodalToolResultForGemini(ctx context.Context, items []any) ([]string, []dto.GeminiPart, []dto.GeminiPart, error) {
+	var texts []string
+	var inlineParts []dto.GeminiPart
+	var liftedParts []dto.GeminiPart
+	for _, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			if s, ok := item.(string); ok && s != "" {
+				texts = append(texts, s)
+			}
+			continue
+		}
+		kind, _ := m["type"].(string)
+		switch kind {
+		case "text":
+			if s, _ := m["text"].(string); s != "" {
+				texts = append(texts, s)
+			}
+		case "image", "document":
+			var block dto.ClaudeMediaMessage
+			if err := kitutil.Unmarshal(raw(m), &block); err != nil || block.Source == nil {
+				continue
+			}
+			if kind == "document" && block.Source.Type == "text" {
+				if s, _ := block.Source.Data.(string); s != "" {
+					texts = append(texts, formatDocText(part{text: s, docTitle: block.Title}))
+				}
+				continue
+			}
+			if block.Source.Type == "url" {
+				data, mime, err := media.ResolveBase64Data(ctx, block.ToFileSource())
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				liftedParts = append(liftedParts, dto.GeminiPart{InlineData: &dto.GeminiInlineData{Data: data, MimeType: mime}})
+				continue
+			}
+			data, _ := block.Source.Data.(string)
+			inline := dto.GeminiPart{InlineData: &dto.GeminiInlineData{Data: data, MimeType: block.Source.MediaType}}
+			if kind == "document" {
+				liftedParts = append(liftedParts, inline)
+			} else {
+				inlineParts = append(inlineParts, inline)
+			}
+		case "image_url", "input_audio", "file":
+			var mc dto.MediaContent
+			if err := kitutil.Unmarshal(raw(m), &mc); err != nil {
+				continue
+			}
+			if kind == "input_audio" {
+				if audio := mc.GetInputAudio(); audio != nil && audio.Data != "" {
+					inlineParts = append(inlineParts, dto.GeminiPart{InlineData: &dto.GeminiInlineData{Data: audio.Data, MimeType: audioMime(audio.Format)}})
+				}
+				continue
+			}
+			if src := mc.ToFileSource(); src != nil {
+				data, mime, err := media.ResolveBase64Data(ctx, src)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				inlineParts = append(inlineParts, dto.GeminiPart{InlineData: &dto.GeminiInlineData{Data: data, MimeType: mime}})
+			}
+		}
+	}
+	return texts, inlineParts, liftedParts, nil
 }

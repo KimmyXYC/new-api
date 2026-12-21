@@ -31,6 +31,8 @@ type ClaudeMediaMessage struct {
 	CacheControl json.RawMessage      `json:"cache_control,omitempty"`
 
 	// Text blocks and citations_delta events.
+	Title     string          `json:"title,omitempty"`
+	Context   string          `json:"context,omitempty"`
 	Citations json.RawMessage `json:"citations,omitempty"`
 	Citation  json.RawMessage `json:"citation,omitempty"`
 

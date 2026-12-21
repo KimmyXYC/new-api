@@ -53,11 +53,7 @@ func composeText(spec TextConverterSpec) TextConverterSpec {
 	}
 	spec.Resp.Convert = func(ctx context.Context, info convmeta.Meta, in any) (any, *dto.Usage, error) {
 		in = responsePointer(in)
-		out, usage, err := translation.Response(info, to, in, sourceUsage(info, in))
-		if err == nil {
-			translation.Attach(info, from, in, out)
-		}
-		return out, usage, err
+		return translation.Response(info, to, in, sourceUsage(info, in))
 	}
 	spec.Resp.NewStreamState = func(o ResponseStreamOptions) any {
 		return translation.NewStream(from, to, o.ID, o.Model, o.Created, o.IncludeUsage, o.EmitSequenceNumber)

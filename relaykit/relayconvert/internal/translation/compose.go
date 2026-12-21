@@ -68,18 +68,36 @@ func (r request) render(ctx context.Context, info convmeta.Meta, target types.Re
 					return 0
 				})
 			}
-			if n := len(out.Contents); n > 0 && c.Role == "user" && out.Contents[n-1].Role == "user" && len(c.Parts) > 0 && c.Parts[0].FunctionResponse != nil {
-				out.Contents[n-1].Parts = append(out.Contents[n-1].Parts, c.Parts...)
+			if len(c.Parts) == 0 {
 				continue
 			}
-			if len(c.Parts) > 0 {
-				out.Contents = append(out.Contents, c)
+			if n := len(out.Contents); n > 0 && out.Contents[n-1].Role == c.Role {
+				prev := &out.Contents[n-1]
+				prevHasFuncResp := len(prev.Parts) > 0 && prev.Parts[0].FunctionResponse != nil
+				curHasFuncResp := c.Parts[0].FunctionResponse != nil
+				if c.Role == "model" || prevHasFuncResp == curHasFuncResp {
+					prev.Parts = append(prev.Parts, c.Parts...)
+					continue
+				}
 			}
+			out.Contents = append(out.Contents, c)
 		}
 		return out, nil
 	case Claude:
 		out := &dto.ClaudeRequest{Model: r.model, Stream: r.stream, Temperature: r.temperature, TopP: r.topP, TopK: r.topK, MaxTokens: r.limit, StopSequences: r.stops}
-		if r.system != "" {
+		if len(r.systemBlocks) > 0 {
+			var sysBlocks []dto.ClaudeMediaMessage
+			for _, sb := range r.systemBlocks {
+				if sb.text == "" {
+					continue
+				}
+				text := sb.text
+				sysBlocks = append(sysBlocks, dto.ClaudeMediaMessage{Type: "text", Text: &text, CacheControl: sb.cacheControl})
+			}
+			if len(sysBlocks) > 0 {
+				out.System = sysBlocks
+			}
+		} else if r.system != "" {
 			out.System = []dto.ClaudeMediaMessage{{Type: "text", Text: &r.system}}
 		}
 		if out.MaxTokens == nil || *out.MaxTokens == 0 {
@@ -114,6 +132,16 @@ func (r request) render(ctx context.Context, info convmeta.Meta, target types.Re
 				blocks = append(blocks, turn{parts: []part{p}}.asClaude(t.restored)...)
 			}
 			if len(blocks) > 0 {
+				if n := len(out.Messages); n > 0 && out.Messages[n-1].Role == t.role {
+					if prev, ok := out.Messages[n-1].Content.([]dto.ClaudeMediaMessage); ok {
+						prevToolOnly := isClaudeToolResultOnly(prev)
+						curToolOnly := isClaudeToolResultOnly(blocks)
+						if t.role == "assistant" || prevToolOnly == curToolOnly {
+							out.Messages[n-1].Content = append(prev, blocks...)
+							continue
+						}
+					}
+				}
 				out.Messages = append(out.Messages, dto.ClaudeMessage{Role: t.role, Content: blocks})
 			}
 		}
@@ -166,15 +194,31 @@ func Request(ctx context.Context, info convmeta.Meta, target types.RelayFormat, 
 	}
 	r.pair(ctx)
 	turns := r.turns[:0]
+	seenConversation := false
 	for _, t := range r.turns {
 		if t.role == "system" || t.role == "developer" {
-			if target != Chat {
+			if !seenConversation && target != Chat {
 				if r.system != "" {
 					r.system += "\n"
 				}
 				r.system += t.text("text")
+				hasCC := false
+				for _, p := range t.parts {
+					if len(p.cacheControl) > 0 {
+						hasCC = true
+						break
+					}
+				}
+				if hasCC || len(r.systemBlocks) > 0 {
+					r.systemBlocks = append(r.systemBlocks, t.parts...)
+				}
 				continue
 			}
+			if seenConversation && (target == Claude || target == Gemini) {
+				t.role = "user"
+			}
+		} else {
+			seenConversation = true
 		}
 		if parts, ok := t.recover(info, target); ok {
 			t.parts = parts
@@ -185,6 +229,23 @@ func Request(ctx context.Context, info convmeta.Meta, target types.RelayFormat, 
 				continue
 			}
 			b := p.args.(dto.MediaContent)
+			if b.Type == dto.ContentTypeInputAudio {
+				if audio := b.GetInputAudio(); audio != nil && audio.Data != "" {
+					if target == Claude {
+						convdiag.Add(ctx, types.ConversionDiagnostic{Code: "unsupported_audio_input", Message: "Anthropic Messages does not support audio input", Severity: types.ConversionDiagnosticWarning})
+						t.parts[j] = part{}
+						continue
+					}
+					t.parts[j] = part{kind: "media", media: &dto.GeminiInlineData{Data: audio.Data, MimeType: audioMime(audio.Format)}, cacheControl: p.cacheControl}
+					continue
+				}
+			}
+			if b.Type == dto.ContentTypeFile {
+				if f := b.GetFile(); f != nil && f.FileId != "" && f.FileData == "" {
+					t.parts[j] = part{kind: "file_ref", id: f.FileId, name: f.FileName, cacheControl: p.cacheControl}
+					continue
+				}
+			}
 			src := b.ToFileSource()
 			if src == nil {
 				continue
@@ -193,8 +254,12 @@ func Request(ctx context.Context, info convmeta.Meta, target types.RelayFormat, 
 			if img := b.GetImageMedia(); img != nil && img.Detail != "" {
 				detail = img.Detail
 			}
+			fileName := ""
+			if f := b.GetFile(); f != nil {
+				fileName = f.FileName
+			}
 			if target == Responses && src.IsURL() {
-				t.parts[j] = part{kind: "media", detail: detail, file: &dto.GeminiFileData{FileUri: src.GetRawData(), MimeType: "image/*"}}
+				t.parts[j] = part{kind: "media", detail: detail, name: fileName, file: &dto.GeminiFileData{FileUri: src.GetRawData(), MimeType: "image/*"}, cacheControl: p.cacheControl}
 				continue
 			}
 			data, mime, err := media.ResolveBase64Data(ctx, src)
@@ -204,7 +269,7 @@ func Request(ctx context.Context, info convmeta.Meta, target types.RelayFormat, 
 			if target == Gemini && !gemini.IsSupportedMimeType(mime) {
 				return nil, fmt.Errorf("mime type is not supported by Gemini: %s", mime)
 			}
-			t.parts[j] = part{kind: "media", detail: detail, media: &dto.GeminiInlineData{Data: data, MimeType: mime}}
+			t.parts[j] = part{kind: "media", detail: detail, name: fileName, media: &dto.GeminiInlineData{Data: data, MimeType: mime}, cacheControl: p.cacheControl}
 		}
 		if len(t.parts) > 0 {
 			turns = append(turns, t)
@@ -237,4 +302,16 @@ func (t turn) hasCall() bool {
 		}
 	}
 	return false
+}
+
+func isClaudeToolResultOnly(blocks []dto.ClaudeMediaMessage) bool {
+	if len(blocks) == 0 {
+		return false
+	}
+	for _, b := range blocks {
+		if b.Type != "tool_result" {
+			return false
+		}
+	}
+	return true
 }

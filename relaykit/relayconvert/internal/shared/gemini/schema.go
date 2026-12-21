@@ -340,12 +340,16 @@ func normalizeGeminiSchemaTypeAndNullable(schema map[string]interface{}) {
 }
 
 // FunctionParameters returns the Gemini function declaration field that
-// carries schema, and its value. A schema that fits Gemini's typed Schema is
-// cleaned as before, and still left out when its properties are empty. Any
-// other schema goes unchanged to parametersJsonSchema when jsonSchema is
-// true; otherwise it is cleaned anyway and misfits names what the typed
-// Schema cannot carry.
+// carries schema, and its value. When jsonSchema is true (Vertex AI and
+// Gemini v1beta), the schema goes directly to parametersJsonSchema unchanged,
+// matching standard JSON Schema semantics without OpenAPI lossy rewriting.
+// Otherwise (Gemini v1), it is cleaned for Gemini's typed Schema, left out
+// when its properties are empty, and misfits names what the typed Schema
+// cannot carry.
 func FunctionParameters(schema any, jsonSchema bool) (field string, value any, misfits []string) {
+	if jsonSchema {
+		return "parametersJsonSchema", schema, nil
+	}
 	misfits = schemaMisfits(schema)
 	object, _ := schema.(map[string]any)
 	properties, hasProperties := object["properties"].(map[string]any)
@@ -365,37 +369,32 @@ func FunctionParameters(schema any, jsonSchema bool) (field string, value any, m
 				break
 			}
 		}
-	}
-	if len(misfits) > 0 && jsonSchema {
-		return "parametersJsonSchema", schema, nil
-	}
-	if emptyObject {
 		return "parameters", nil, misfits
 	}
 	return "parameters", CleanFunctionParameters(schema), misfits
 }
 
 // ApplyResponseSchema sets the structured output schema from the json_schema
-// object of an OpenAI response format. A schema that fits Gemini's typed
-// Schema keeps the responseSchema cleanup. Any other schema is sent unchanged
-// as responseJsonSchema when jsonSchema is true; otherwise it is cleaned
-// anyway and a diagnostic at path names what responseSchema cannot carry.
+// object of an OpenAI response format. When jsonSchema is true (Vertex AI and
+// Gemini v1beta), the schema is sent unchanged as responseJsonSchema. Otherwise
+// it keeps the responseSchema cleanup and records any dropped JSON Schema
+// features as diagnostics.
 func ApplyResponseSchema(ctx context.Context, config *dto.GeminiChatGenerationConfig, rawFormat json.RawMessage, path string, jsonSchema bool) {
 	var format dto.FormatJsonSchema
 	if err := kitutil.Unmarshal(rawFormat, &format); err != nil {
 		return
 	}
-	misfits := schemaMisfits(format.Schema)
-	if len(misfits) > 0 && jsonSchema {
+	if jsonSchema {
 		// The raw member keeps the client's key order.
 		var raw struct {
 			Schema json.RawMessage `json:"schema"`
 		}
-		if err := kitutil.Unmarshal(rawFormat, &raw); err == nil {
+		if err := kitutil.Unmarshal(rawFormat, &raw); err == nil && len(raw.Schema) > 0 && string(raw.Schema) != "null" {
 			config.ResponseJsonSchema = raw.Schema
 			return
 		}
 	}
+	misfits := schemaMisfits(format.Schema)
 	config.ResponseSchema = RemoveAdditionalProperties(format.Schema, 0)
 	if len(misfits) > 0 {
 		convdiag.Add(ctx, types.ConversionDiagnostic{

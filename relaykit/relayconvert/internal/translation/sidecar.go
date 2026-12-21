@@ -24,6 +24,7 @@ type reference struct {
 	_                   struct{} `cbor:",toarray"`
 	Kind, ID, Signature string
 	Size                int
+	Raw                 []byte
 }
 type envelope struct {
 	_               struct{} `cbor:",toarray"`
@@ -73,12 +74,12 @@ func seal(info convmeta.Meta, protocol types.RelayFormat, native, visible turn) 
 	needed := false
 	size := 0
 	for _, p := range native.parts {
-		size += len(p.signature) + len(p.id)
+		size += len(p.signature) + len(p.id) + len(p.raw)
 		if size > maxToken || gateway(p.signature) {
 			return ""
 		}
-		needed = needed || p.signature != "" || p.kind == "call"
-		e.Layout = append(e.Layout, reference{Kind: p.kind, Size: len(p.text), Signature: p.signature, ID: p.id})
+		needed = needed || p.signature != "" || p.kind == "call" || p.kind == "native_block"
+		e.Layout = append(e.Layout, reference{Kind: p.kind, Size: len(p.text), Signature: p.signature, ID: p.id, Raw: p.raw})
 	}
 	if !needed {
 		return ""
@@ -157,6 +158,11 @@ func (t turn) recover(info convmeta.Meta, target types.RelayFormat) ([]part, boo
 			p.file, p.media = media[0].file, media[0].media
 			media = media[1:]
 		case "encrypted", "redacted_thinking":
+		case "native_block":
+			if len(r.Raw) == 0 {
+				return nil, false
+			}
+			p.raw = r.Raw
 		default:
 			return nil, false
 		}
@@ -182,7 +188,7 @@ func nativeTurns(v any) []turn {
 		}
 	case *dto.ClaudeResponse:
 		t := turn{role: "assistant"}
-		t.claude(r.Content)
+		t.claudeWithNative(r.Content, true)
 		turns = append(turns, t)
 	case *dto.GeminiChatResponse:
 		for _, c := range r.Candidates {
@@ -193,7 +199,7 @@ func nativeTurns(v any) []turn {
 	case *dto.OpenAIResponsesResponse:
 		t := turn{role: "assistant"}
 		for _, o := range r.Output {
-			t.response(o)
+			t.responseWithNative(o, true)
 		}
 		turns = append(turns, t)
 	}
