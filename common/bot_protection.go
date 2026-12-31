@@ -22,7 +22,19 @@ func ParseCapConfig(raw string) (CapConfig, bool) {
 	u, err := url.Parse(strings.TrimSpace(cfg.Endpoint))
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || cfg.Secret == "" ||
-		strings.ContainsAny(u.Path, "\\?#") || strings.Trim(u.Path, "/") == "" {
+		strings.ContainsAny(u.Path, "\\?#") || strings.Contains(u.Path, "//") {
+		return CapConfig{}, false
+	}
+	trimmedPath := strings.Trim(u.Path, "/")
+	if trimmedPath == "" {
+		return CapConfig{}, false
+	}
+	for segment := range strings.SplitSeq(trimmedPath, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return CapConfig{}, false
+		}
+	}
+	if strings.EqualFold(trimmedPath, "siteverify") || strings.HasSuffix(strings.ToLower(trimmedPath), "/siteverify") {
 		return CapConfig{}, false
 	}
 	if ip := net.ParseIP(u.Hostname()); ip != nil && (!ip.IsGlobalUnicast() || isPrivateIP(ip)) {

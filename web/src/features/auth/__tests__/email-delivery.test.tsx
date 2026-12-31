@@ -32,6 +32,7 @@ import { api } from '@/lib/api'
 import { STATUS_QUERY_KEY } from '@/lib/status-query'
 
 import { ForgotPassword } from '../forgot-password'
+import { UserAuthForm } from '../sign-in/components/user-auth-form'
 import { SignUp } from '../sign-up'
 import type { SystemStatus } from '../types'
 
@@ -256,4 +257,30 @@ it('gates password recovery on the selected Cap widget and clears reset tokens',
     EventTarget.prototype.dispatchEvent.call(widget, new Event('reset'))
   })
   expect(send).toBeDisabled()
+})
+
+it('prompts users to complete human verification when submitting sign-in with an unsolved Cap widget', async () => {
+  const user = userEvent.setup()
+  const post = vi.spyOn(api, 'post')
+  await renderAuthPage(
+    () => (
+      <>
+        <h2>Sign in</h2>
+        <UserAuthForm />
+      </>
+    ),
+    {
+      turnstile_check: true,
+      bot_protection_provider: 'cap',
+      cap_endpoint: 'https://cap.example.com/site/',
+    }
+  )
+  await user.type(screen.getByLabelText(/username/i), 'alice')
+  await user.type(screen.getByLabelText(/^password$/i), 'Secret123!')
+  await user.click(screen.getByRole('button', { name: 'Sign in' }))
+
+  expect(
+    await screen.findByText('Please complete the human verification first.')
+  ).toBeVisible()
+  expect(post).not.toHaveBeenCalled()
 })

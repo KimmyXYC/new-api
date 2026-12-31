@@ -47,8 +47,16 @@ export function Turnstile({
 }: TurnstileProps) {
   const { t } = useTranslation()
   const ref = useRef<HTMLDivElement | null>(null)
+  const onVerifyRef = useRef(onVerify)
+  const onExpireRef = useRef(onExpire)
 
-  const [loadFailed, setLoadFailed] = useState(false)
+  useEffect(() => {
+    onVerifyRef.current = onVerify
+    onExpireRef.current = onExpire
+  }, [onVerify, onExpire])
+
+  const [failedSiteKey, setFailedSiteKey] = useState<string | null>(null)
+  const loadFailed = Boolean(cap && siteKey && failedSiteKey === siteKey)
   useEffect(() => {
     if (!siteKey) return
     if (cap) {
@@ -58,17 +66,20 @@ export function Turnstile({
       const widget = document.createElement('cap-widget')
       widget.setAttribute('data-cap-api-endpoint', siteKey)
       const solve = (event: CustomEvent<{ token: string }>) =>
-        onVerify(event.detail.token)
-      const reset = () => onExpire?.()
+        onVerifyRef.current(event.detail.token)
+      const reset = () => onExpireRef.current?.()
       widget.addEventListener('solve', solve)
       widget.addEventListener('reset', reset)
       widget.addEventListener('error', reset)
       import('@cap.js/widget')
         .then(() => {
-          if (!disposed) host.replaceChildren(widget)
+          if (!disposed) {
+            setFailedSiteKey(null)
+            host.replaceChildren(widget)
+          }
         })
         .catch(() => {
-          if (!disposed) setLoadFailed(true)
+          if (!disposed) setFailedSiteKey(siteKey)
         })
       return () => {
         disposed = true
@@ -85,9 +96,9 @@ export function Turnstile({
       try {
         widgetId = window.turnstile.render(ref.current, {
           sitekey: siteKey,
-          callback: (token: string) => onVerify(token),
-          'error-callback': () => onExpire?.(),
-          'expired-callback': () => onExpire?.(),
+          callback: (token: string) => onVerifyRef.current(token),
+          'error-callback': () => onExpireRef.current?.(),
+          'expired-callback': () => onExpireRef.current?.(),
         })
       } catch {
         /* empty */
@@ -114,7 +125,7 @@ export function Turnstile({
       script?.removeEventListener('load', render)
       if (widgetId) window.turnstile?.remove(widgetId)
     }
-  }, [cap, siteKey, onVerify, onExpire])
+  }, [cap, siteKey])
 
   if (!siteKey || (cap && loadFailed)) {
     return (

@@ -47,7 +47,11 @@ export function useTurnstile() {
     if (!isTurnstileEnabled) return ''
     if (!turnstileReady) {
       toast.info(
-        i18next.t('Please wait a moment, human check is initializing...')
+        i18next.t(
+          cap
+            ? 'Please complete the human verification first.'
+            : 'Please wait a moment, human check is initializing...'
+        )
       )
       return null
     }

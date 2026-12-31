@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 )
 
@@ -74,20 +75,39 @@ func verifyTurnstile(c *gin.Context, secret, token string) bool {
 	return verifyBotResponse(turnstileClient, req)
 }
 
-// Check the actual dial address to prevent DNS rebinding. Do not follow
-// redirects or send the site secret through a configured HTTP proxy.
+func capDialControl(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	ip := net.ParseIP(host)
+	if err != nil || ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
+		return errors.New("invalid Cap destination")
+	}
+	fetchSetting := system_setting.GetFetchSetting()
+	if fetchSetting != nil && (!fetchSetting.EnableSSRFProtection || fetchSetting.AllowPrivateIp) {
+		return nil
+	}
+	if !ip.IsGlobalUnicast() || !(&common.SSRFProtection{}).IsIPAccessAllowed(ip) {
+		return errors.New("invalid Cap destination")
+	}
+	return nil
+}
+
+// Check the actual dial address to prevent DNS rebinding and do not follow
+// redirects so the site secret is never forwarded to another host.
 var capClient = &http.Client{
 	Timeout:       10 * time.Second,
 	CheckRedirect: turnstileClient.CheckRedirect,
 	Transport: &http.Transport{
-		DialContext: (&net.Dialer{Control: func(_, address string, _ syscall.RawConn) error {
-			host, _, err := net.SplitHostPort(address)
-			ip := net.ParseIP(host)
-			if err != nil || !ip.IsGlobalUnicast() || !(&common.SSRFProtection{}).IsIPAccessAllowed(ip) {
-				return errors.New("invalid Cap destination")
-			}
-			return nil
-		}}).DialContext,
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+			Control:   capDialControl,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
 	},
 }
 
@@ -110,7 +130,7 @@ func verifyCap(c *gin.Context, cfg common.CapConfig, token string) bool {
 func verifyBotResponse(client *http.Client, req *http.Request) bool {
 	resp, err := client.Do(req)
 	if err != nil {
-		common.SysError(common.LogText("Bot verification request failed"))
+		common.SysError(common.LogText("Bot verification request failed: %s", err.Error()))
 		return false
 	}
 	defer resp.Body.Close()
