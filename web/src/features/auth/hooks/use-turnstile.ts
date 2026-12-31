@@ -33,8 +33,12 @@ export function useTurnstile() {
 
   const isTurnstileEnabled =
     status?.turnstile_check ?? status?.data?.turnstile_check ?? false
-  const siteKey =
-    status?.turnstile_site_key ?? status?.data?.turnstile_site_key ?? ''
+  const cap =
+    (status?.bot_protection_provider ??
+      status?.data?.bot_protection_provider) === 'cap'
+  const siteKey = cap
+    ? (status?.cap_endpoint ?? status?.data?.cap_endpoint ?? '')
+    : (status?.turnstile_site_key ?? status?.data?.turnstile_site_key ?? '')
   const turnstileReady =
     !isTurnstileEnabled || Boolean(siteKey && turnstileToken)
 
@@ -57,6 +61,7 @@ export function useTurnstile() {
     turnstileReady,
     turnstileWidgetKey,
     turnstileProps: {
+      cap,
       siteKey,
       onVerify: setTurnstileToken,
       onExpire: clearToken,

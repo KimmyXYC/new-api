@@ -52,12 +52,14 @@ import type { CheckinRecord } from '../types'
 
 interface CheckinCalendarCardProps {
   checkinEnabled: boolean
+  cap?: boolean
   turnstileEnabled: boolean
   turnstileSiteKey: string
 }
 
 export function CheckinCalendarCard({
   checkinEnabled,
+  cap,
   turnstileEnabled,
   turnstileSiteKey,
 }: CheckinCalendarCardProps) {
@@ -135,9 +137,9 @@ export function CheckinCalendarCard({
     (message?: string) => {
       if (!turnstileEnabled) return false
       if (typeof message !== 'string') return true
-      return message.includes('Turnstile')
+      return message.includes(cap ? 'Cap' : 'Turnstile')
     },
-    [turnstileEnabled]
+    [cap, turnstileEnabled]
   )
 
   const doCheckin = useCallback(
@@ -212,7 +214,10 @@ export function CheckinCalendarCard({
     const remaining = 7 - (days.length % 7)
     if (remaining < 7) {
       for (let i = 1; i <= remaining; i++) {
-        days.push({ date: new Date(year, month + 1, i), isCurrentMonth: false })
+        days.push({
+          date: new Date(year, month + 1, i),
+          isCurrentMonth: false,
+        })
       }
     }
 
@@ -272,6 +277,7 @@ export function CheckinCalendarCard({
         <div className='flex justify-center py-4'>
           <Turnstile
             key={turnstileWidgetKey}
+            cap={cap}
             siteKey={turnstileSiteKey}
             onVerify={(token) => {
               doCheckin(token)
@@ -325,7 +331,9 @@ export function CheckinCalendarCard({
               </div>
             </button>
             <Button
-              onClick={() => doCheckin()}
+              onClick={() =>
+                turnstileEnabled ? setTurnstileModalVisible(true) : doCheckin()
+              }
               disabled={checkinLoading || checkedToday}
               size='sm'
               className='w-full shrink-0 sm:w-auto'

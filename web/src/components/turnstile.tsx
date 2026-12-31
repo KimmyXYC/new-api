@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -31,6 +31,7 @@ declare global {
 }
 
 interface TurnstileProps {
+  cap?: boolean
   siteKey: string
   onVerify: (token: string) => void
   onExpire?: () => void
@@ -38,6 +39,7 @@ interface TurnstileProps {
 }
 
 export function Turnstile({
+  cap,
   siteKey,
   onVerify,
   onExpire,
@@ -46,8 +48,36 @@ export function Turnstile({
   const { t } = useTranslation()
   const ref = useRef<HTMLDivElement | null>(null)
 
+  const [loadFailed, setLoadFailed] = useState(false)
   useEffect(() => {
     if (!siteKey) return
+    if (cap) {
+      const host = ref.current
+      if (!host) return
+      let disposed = false
+      const widget = document.createElement('cap-widget')
+      widget.setAttribute('data-cap-api-endpoint', siteKey)
+      const solve = (event: CustomEvent<{ token: string }>) =>
+        onVerify(event.detail.token)
+      const reset = () => onExpire?.()
+      widget.addEventListener('solve', solve)
+      widget.addEventListener('reset', reset)
+      widget.addEventListener('error', reset)
+      import('@cap.js/widget')
+        .then(() => {
+          if (!disposed) host.replaceChildren(widget)
+        })
+        .catch(() => {
+          if (!disposed) setLoadFailed(true)
+        })
+      return () => {
+        disposed = true
+        widget.removeEventListener('solve', solve as EventListener)
+        widget.removeEventListener('reset', reset)
+        widget.removeEventListener('error', reset)
+        widget.remove()
+      }
+    }
     let widgetId: string | undefined
     let script: HTMLScriptElement | null = null
     const render = () => {
@@ -84,13 +114,15 @@ export function Turnstile({
       script?.removeEventListener('load', render)
       if (widgetId) window.turnstile?.remove(widgetId)
     }
-  }, [siteKey, onVerify, onExpire])
+  }, [cap, siteKey, onVerify, onExpire])
 
-  if (!siteKey) {
+  if (!siteKey || (cap && loadFailed)) {
     return (
       <Alert variant='destructive'>
         <AlertDescription>
-          {t('Turnstile is enabled but site key is empty.')}
+          {cap
+            ? t('Cap verification failed. Please try again.')
+            : t('Turnstile is enabled but site key is empty.')}
         </AlertDescription>
       </Alert>
     )

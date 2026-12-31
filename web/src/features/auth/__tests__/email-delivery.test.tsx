@@ -227,3 +227,33 @@ it.each([
     )
   }
 )
+
+it('gates password recovery on the selected Cap widget and clears reset tokens', async () => {
+  await renderAuthPage(ForgotPassword, {
+    turnstile_check: true,
+    bot_protection_provider: 'cap',
+    cap_endpoint: 'https://cap.example.com/site/',
+  })
+  const send = screen.getByRole('button', { name: 'Send reset email' })
+  expect(send).toBeDisabled()
+  const widget = await waitFor(() => {
+    const element = document.querySelector('cap-widget')
+    expect(element).toHaveAttribute(
+      'data-cap-api-endpoint',
+      'https://cap.example.com/site/'
+    )
+    if (!element) throw new Error('Missing Cap widget')
+    return element
+  })
+  act(() => {
+    EventTarget.prototype.dispatchEvent.call(
+      widget,
+      new CustomEvent('solve', { detail: { token: 'verified' } })
+    )
+  })
+  expect(send).toBeEnabled()
+  act(() => {
+    EventTarget.prototype.dispatchEvent.call(widget, new Event('reset'))
+  })
+  expect(send).toBeDisabled()
+})
