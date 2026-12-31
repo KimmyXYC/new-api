@@ -127,6 +127,13 @@ func ResponsesRequestToChatCompletionsRequest(ctx context.Context, info convmeta
 // All conversions away from Responses require a stateless request and must
 // reject prewarming, even when the target has no cache options of its own.
 func statelessRequestOptions(ctx context.Context, info convmeta.Meta, target types.RelayFormat, req *dto.OpenAIResponsesRequest) (json.RawMessage, error) {
+	if err := ValidateRequestChatUnsupportedFields(req); err != nil {
+		return nil, err
+	}
+	return oaicache.ConvertOptions(ctx, info, target, req.PromptCacheOptions)
+}
+
+func ValidateRequestChatUnsupportedFields(req *dto.OpenAIResponsesRequest) error {
 	unsupported := make([]string, 0, 4)
 	if rawJSONPresent(req.Conversation) {
 		unsupported = append(unsupported, "conversation")
@@ -141,9 +148,9 @@ func statelessRequestOptions(ctx context.Context, info convmeta.Meta, target typ
 		unsupported = append(unsupported, "context_management")
 	}
 	if len(unsupported) > 0 {
-		return nil, fmt.Errorf("responses to chat conversion does not support stateful fields: %s", strings.Join(unsupported, ", "))
+		return fmt.Errorf("responses to chat conversion does not support stateful fields: %s", strings.Join(unsupported, ", "))
 	}
-	return oaicache.ConvertOptions(ctx, info, target, req.PromptCacheOptions)
+	return nil
 }
 
 func responsesRequestMessagesToChat(ctx context.Context, req *dto.OpenAIResponsesRequest) ([]dto.Message, error) {

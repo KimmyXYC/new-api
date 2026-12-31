@@ -119,7 +119,7 @@ func (r request) render(ctx context.Context, info convmeta.Meta, target types.Re
 			var blocks []dto.ClaudeMediaMessage
 			for _, p := range t.parts {
 				if p.kind == "rich" {
-					b, err := oairesponses.ClaudeContent(ctx, p.args)
+					b, err := oairesponses.ClaudeContent(ctx, p.args, t.role)
 					if err != nil {
 						return nil, err
 					}
@@ -128,7 +128,11 @@ func (r request) render(ctx context.Context, info convmeta.Meta, target types.Re
 				}
 				if p.kind == "result" {
 					if _, ok := r.source.(*dto.OpenAIResponsesRequest); ok {
-						p.args = oairesponses.ClaudeResult(ctx, p.args)
+						var err error
+						p.args, err = oairesponses.ClaudeResult(ctx, p.id, p.args)
+						if err != nil {
+							return nil, err
+						}
 					}
 				}
 				blocks = append(blocks, turn{parts: []part{p}}.asClaude(t.restored)...)

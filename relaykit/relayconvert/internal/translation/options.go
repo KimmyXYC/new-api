@@ -246,7 +246,11 @@ func (r request) chatRequest(ctx context.Context, info convmeta.Meta) (*dto.Gene
 					}
 				}
 				if _, ok := r.source.(*dto.OpenAIResponsesRequest); ok {
-					value, more = oairesponses.ToolOutput(ctx, p.args)
+					var err error
+					value, more, err = oairesponses.ToolOutput(ctx, p.args)
+					if err != nil {
+						return nil, err
+					}
 				} else if _, claude := r.source.(*dto.ClaudeRequest); claude && kitutil.GetJsonType(raw(value)) == "array" {
 					var blocks []dto.ClaudeMediaMessage
 					if err := kitutil.Unmarshal(raw(value), &blocks); err != nil {
