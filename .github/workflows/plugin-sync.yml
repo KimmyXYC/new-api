@@ -33,7 +33,8 @@ jobs:
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           repository: QuantumNous/new-api-plugins
-          ref: main
+          # Rebuild rc.53 against the reviewed marketplace snapshot in rc53_test.go.
+          ref: ${{ github.repository == 'KimmyXYC/new-api' && (inputs.tag == 'v1.0.0-rc.53' || github.ref == 'refs/tags/v1.0.0-rc.53') && '18cb3a37fe459f3b8d9bbc8744454d3a0227e8bd' || 'main' }}
           path: new-api-plugins
           persist-credentials: false
       - name: Set up Go

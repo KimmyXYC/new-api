@@ -114,7 +114,7 @@ func raw(v any) json.RawMessage    { b, _ := kitutil.Marshal(v); return b }
 func str(v json.RawMessage) string { var s string; _ = kitutil.Unmarshal(v, &s); return s }
 func arguments(s string) any {
 	var a any
-	if kitutil.UnmarshalJsonStr(s, &a) != nil || a == nil {
+	if kitutil.UnmarshalUseNumber([]byte(s), &a) != nil || a == nil {
 		return map[string]any{}
 	}
 	return a

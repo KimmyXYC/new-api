@@ -232,6 +232,9 @@ func (s *Stream) responseEvents(v *dto.ResponsesStreamResponse) ([]event, error)
 		p.kind = "text"
 		s.seen[i] = true
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+		if s.To == Gemini && v.Type == "response.reasoning_summary_text.delta" {
+			return nil, nil
+		}
 		p.kind = "thinking"
 		s.seen[i] = true
 	case "response.output_item.added", "response.output_item.done":
@@ -281,6 +284,9 @@ func (s *Stream) responseEvents(v *dto.ResponsesStreamResponse) ([]event, error)
 	case "response.completed", "response.done", "response.incomplete":
 		var out []event
 		reason := "stop"
+		if v.Type == "response.incomplete" {
+			reason = "length"
+		}
 		if v.Response != nil {
 			if f, ok := oairesponses.ResponsesFinishReasonFromStatus(v.Response); ok {
 				reason = f
@@ -335,7 +341,11 @@ func (s *Stream) decode(v any) ([]event, error) {
 				if p.kind == "call" {
 					p.index = s.nextCall
 					s.nextCall++
-					p.text = string(raw(p.args))
+					if p.args != nil {
+						p.text = string(raw(p.args))
+					} else {
+						p.text = "{}"
+					}
 					if p.id == "" {
 						p.id = "call_" + kitutil.GetUUID()
 					}

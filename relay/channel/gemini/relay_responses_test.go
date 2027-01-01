@@ -209,7 +209,7 @@ func TestGeminiChatTranslationOverHTTP(t *testing.T) {
 	constant.StreamingTimeout = 300
 	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
 	const payload = `{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"answer","thoughtSignature":"native-signature"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":4,"candidatesTokenCount":3,"thoughtsTokenCount":2,"totalTokenCount":15}}`
-	for _, mode := range []string{"json", "sse"} {
+	for _, mode := range []string{"json", "sse", "sse-usage"} {
 		t.Run(mode, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var request dto.GeminiChatRequest
@@ -217,7 +217,7 @@ func TestGeminiChatTranslationOverHTTP(t *testing.T) {
 					http.Error(w, "invalid body", 400)
 					return
 				}
-				if mode == "sse" {
+				if mode != "json" {
 					w.Header().Set("Content-Type", "text/event-stream")
 					io.WriteString(w, "data: "+payload+"\n\n")
 					return
@@ -229,8 +229,9 @@ func TestGeminiChatTranslationOverHTTP(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-			info := newGeminiResponsesRelayInfo(mode == "sse")
+			info := newGeminiResponsesRelayInfo(mode != "json")
 			info.RelayFormat = types.RelayFormatOpenAI
+			info.ShouldIncludeUsage = mode == "sse-usage"
 			info.RelayMode = relayconstant.RelayModeChatCompletions
 			info.ConvOptions().TurnKey = func() ([]byte, error) { return bytes.Repeat([]byte{4}, 32), nil }
 			req, err := (&Adaptor{}).ConvertOpenAIRequest(c, info, &dto.GeneralOpenAIRequest{Model: "gemini-test", Messages: []dto.Message{{Role: "user", Content: "question"}}})
@@ -242,7 +243,7 @@ func TestGeminiChatTranslationOverHTTP(t *testing.T) {
 			defer resp.Body.Close()
 			require.Equal(t, 200, resp.StatusCode)
 			handler := GeminiChatHandler
-			if mode == "sse" {
+			if mode != "json" {
 				handler = GeminiChatStreamHandler
 			}
 			usage, apiErr := handler(c, info, resp)
@@ -255,8 +256,14 @@ func TestGeminiChatTranslationOverHTTP(t *testing.T) {
 			assert.Contains(t, body, "answer")
 			assert.Contains(t, body, "TkFU")
 			assert.NotContains(t, body, "native-signature")
-			if mode == "sse" {
+			if mode != "json" {
 				assert.Equal(t, 1, strings.Count(body, "[DONE]"))
+				assert.Equal(t, 1, strings.Count(body, `"role":"assistant"`))
+				wantUsage := 0
+				if info.ShouldIncludeUsage {
+					wantUsage = 1
+				}
+				assert.Equal(t, wantUsage, strings.Count(body, `"usage":{`))
 			}
 		})
 	}

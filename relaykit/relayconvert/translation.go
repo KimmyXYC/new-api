@@ -1,14 +1,17 @@
 package relayconvert
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"reflect"
+	"strings"
+
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/translation"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/types"
-
-	"reflect"
 )
 
 func responsePointer(v any) any {
@@ -26,14 +29,101 @@ func sourceUsage(info convmeta.Meta, v any) *dto.Usage {
 	}
 	return canonicalUsageFromResponse(v)
 }
+
+// Cache boundaries depend on the original ordering of messages and tools.
+// Dispatch before the translation engine coalesces adjacent content blocks.
+func needsCacheConversion(in any, to types.RelayFormat) bool {
+	switch v := in.(type) {
+	case *dto.GeneralOpenAIRequest:
+		if v.PromptCacheKey != "" || len(v.PromptCacheOptions)+len(v.PromptCacheRetention) > 0 {
+			return true
+		}
+		var marked, richMedia bool
+		for _, m := range v.Messages {
+			if hasCacheMarker(m.ToolCalls) {
+				return true
+			}
+			if m.Refusal != nil && strings.TrimSpace(m.Role) != m.Role {
+				return true
+			}
+			if m.Content == nil || m.IsStringContent() {
+				continue
+			}
+			parts := m.ContentWithRefusal()
+			image := false
+			for _, p := range parts {
+				if len(p.PromptCacheBreakpoint) > 0 {
+					return true
+				}
+				marked = marked || len(p.CacheControl) > 0
+				image = image || p.Type == dto.ContentTypeImageURL
+				richMedia = richMedia || p.Type == dto.ContentTypeInputAudio || p.Type == dto.ContentTypeFile
+				if p.Type == dto.ContentTypeRefusal && to == types.RelayFormatOpenAIResponses && len(m.ReasoningDetails) == 0 {
+					return true
+				}
+			}
+			// Native tool result blocks and opaque JSON must not be flattened.
+			if m.Role == "tool" && (to == types.RelayFormatClaude || to == types.RelayFormatOpenAIResponses) && !image && !richMedia {
+				return true
+			}
+			if blocks, ok := m.Content.([]any); ok && len(blocks) > len(parts) && to == types.RelayFormatOpenAIResponses && m.Role != "tool" {
+				return true
+			}
+		}
+		// Rich media needs the translator's file/audio diagnostics.
+		return marked && !richMedia
+	case *dto.OpenAIResponsesRequest:
+		return len(v.PromptCacheOptions)+len(v.PromptCacheRetention)+len(v.PromptCacheKey) > 0 || hasCacheMarker(v.Input) || hasCacheMarker(v.Instructions)
+	case *dto.ClaudeRequest:
+		if v.PromptCacheKey != nil || len(v.CacheControl) > 0 {
+			return true
+		}
+		marked := false
+		for _, part := range v.ParseSystem() {
+			marked = marked || len(part.CacheControl) > 0
+		}
+		for _, m := range v.Messages {
+			if m.IsStringContent() {
+				continue
+			}
+			parts, err := m.ParseContent()
+			if err != nil {
+				return true
+			}
+			for _, part := range parts {
+				// Preserve text documents through the translator's document renderer.
+				if part.Type == "document" && part.Source != nil && part.Source.Type == "text" {
+					return false
+				}
+				marked = marked || len(part.CacheControl) > 0
+				if part.Type == "tool_result" && !part.IsStringContent() {
+					data, _ := kitutil.Marshal(part.Content)
+					marked = marked || hasCacheMarker(data)
+				}
+			}
+		}
+		return marked
+	}
+	return false
+}
+
+func hasCacheMarker(data []byte) bool {
+	return bytes.Contains(data, []byte(`"cache_control"`)) || bytes.Contains(data, []byte(`"prompt_cache_breakpoint"`))
+}
+
 func composeText(spec TextConverterSpec) TextConverterSpec {
 	from, to := spec.From, spec.To
+	nativeRequest := spec.Req.Convert
 	spec.Req = TextRequestSide{Convert: func(ctx context.Context, info convmeta.Meta, in any) (any, error) {
-		return translation.Request(ctx, info, to, responsePointer(in))
+		in = responsePointer(in)
+		if nativeRequest != nil && needsCacheConversion(in, to) {
+			return nativeRequest(ctx, info, in)
+		}
+		return translation.Request(ctx, info, to, in)
 	}}
 
 	spec.Resp.StepConverters = nil
-	if spec.Resp.ConvertStream != nil {
+	if spec.Resp.ConvertStream != nil || from == types.RelayFormatClaude && to == types.RelayFormatGemini {
 		spec.Resp.ConvertStream = func(ctx context.Context, info convmeta.Meta, in any) (any, *dto.Usage, error) {
 			in = responsePointer(in)
 			u := sourceUsage(info, in)
@@ -112,9 +202,6 @@ func chatClaudeFrame(in *dto.ChatCompletionsStreamResponse, info convmeta.Meta) 
 		meta.TranslationState = s
 	}
 	u := in.Usage
-	if u == nil {
-		u = meta.Usage
-	}
 	frames, _, err := s.Chunk(info, in, u)
 	if err != nil {
 		return nil, err

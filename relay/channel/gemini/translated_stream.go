@@ -25,6 +25,10 @@ func translatedStream(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			case *dto.ClaudeResponse:
 				err = helper.ClaudeData(c, *v)
 			case *dto.ChatCompletionsStreamResponse:
+				// Chat clients opt in to a single, separate usage chunk.
+				if len(v.Choices) > 0 {
+					v.Usage = nil
+				}
 				err = handleStream(c, info, v)
 			}
 			if err != nil {

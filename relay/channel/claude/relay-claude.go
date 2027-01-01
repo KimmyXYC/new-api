@@ -93,6 +93,7 @@ type Stream struct {
 	started           bool
 	sentOutput        bool
 	pendingGeminiStop []relayconvert.ResponseResult
+	blockState        relayconvert.ClaudeToChatStreamState
 }
 
 func NewStream(c *gin.Context, info *relaycommon.RelayInfo) *Stream {
@@ -168,6 +169,17 @@ func (s *Stream) HandleData(c *gin.Context, info *relaycommon.RelayInfo, data st
 	var claudeResponse dto.ClaudeResponse
 	if apiErr := s.decodeEvent(c, info, data, &claudeResponse); apiErr != nil {
 		return apiErr
+	}
+	// Validate Claude block identity and completion before committing billable
+	// content. Translation also preserves native metadata for signed turns.
+	if info.RelayFormat == types.RelayFormatOpenAI || info.RelayFormat == types.RelayFormatGemini {
+		chunk, err := s.blockState.ConvertChunk(&claudeResponse)
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeBadResponseBody)
+		}
+		if chunk == nil && (claudeResponse.Type == "message_stop" || claudeResponse.Type == "message_delta" && claudeResponse.Delta != nil && claudeResponse.Delta.StopReason != nil) {
+			return nil
+		}
 	}
 	if info.RelayFormat == types.RelayFormatClaude {
 		s.acceptBlock(info, &claudeResponse)

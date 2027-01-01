@@ -9,6 +9,24 @@
       "choices": [
         {
           "delta": {
+            "role": "assistant"
+          },
+          "logprobs": null,
+          "finish_reason": null,
+          "index": 0
+        }
+      ],
+      "usage": null
+    },
+    {
+      "id": "stream_fixed",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "upstream-model",
+      "system_fingerprint": null,
+      "choices": [
+        {
+          "delta": {
             "content": "Hello"
           },
           "logprobs": null,

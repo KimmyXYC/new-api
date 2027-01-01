@@ -49,6 +49,16 @@ export const ADVANCED_CUSTOM_CONVERTER_OPTIONS: Array<{
     triggerLabel: 'To OpenAI Chat',
   },
   {
+    value: 'claude_messages_to_gemini_generate_content',
+    label: 'Anthropic Messages to Gemini Generate Content',
+    triggerLabel: 'To Gemini Generate Content',
+  },
+  {
+    value: 'gemini_generate_content_to_claude_messages',
+    label: 'Gemini Generate Content to Anthropic Messages',
+    triggerLabel: 'To Anthropic Messages',
+  },
+  {
     value: 'claude_messages_to_openai_responses',
     label: 'Anthropic Messages to OpenAI Responses',
     triggerLabel: 'To OpenAI Responses',
@@ -479,11 +489,13 @@ export function getAdvancedCustomConverterDefaults(
   }
   if (
     converter === 'openai_chat_completions_to_anthropic_messages' ||
+    converter === 'gemini_generate_content_to_claude_messages' ||
     converter === 'openai_responses_to_claude_messages'
   ) {
     return { upstream_path: claudeMessagesPath, auth: apiKeyHeaderAuth() }
   }
   if (
+    converter === 'claude_messages_to_gemini_generate_content' ||
     converter === 'openai_chat_completions_to_gemini_generate_content' ||
     converter === 'openai_responses_to_gemini_generate_content'
   ) {
@@ -939,6 +951,7 @@ function isConverterPathAllowed(
   if (incomingPath === '/v1/alpha/search') return false
   if (
     converter === 'anthropic_messages_to_openai_chat_completions' ||
+    converter === 'claude_messages_to_gemini_generate_content' ||
     converter === 'claude_messages_to_openai_responses'
   ) {
     return incomingPath === '/v1/messages'

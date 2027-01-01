@@ -273,10 +273,11 @@ func TestRequestConverterRegistryListsSupportedTextConverters(t *testing.T) {
 		{converter: ConverterOpenAIChatToOpenAIResponses, from: types.RelayFormatOpenAI, to: types.RelayFormatOpenAIResponses, quality: RequestConverterQualityGood, advancedCustom: true},
 		{converter: ConverterOpenAIResponsesToOpenAIChat, from: types.RelayFormatOpenAIResponses, to: types.RelayFormatOpenAI, quality: RequestConverterQualityGood, advancedCustom: true},
 		{
-			converter: requestConverterClaudeToGemini,
-			from:      types.RelayFormatClaude,
-			to:        types.RelayFormatGemini,
-			quality:   RequestConverterQualityDiscouraged,
+			converter:      ConverterClaudeMessagesToGemini,
+			advancedCustom: true,
+			from:           types.RelayFormatClaude,
+			to:             types.RelayFormatGemini,
+			quality:        RequestConverterQualityDiscouraged,
 		},
 		{
 			converter:      requestConverterClaudeToResponses,
@@ -286,10 +287,11 @@ func TestRequestConverterRegistryListsSupportedTextConverters(t *testing.T) {
 			advancedCustom: true,
 		},
 		{
-			converter: requestConverterGeminiToClaude,
-			from:      types.RelayFormatGemini,
-			to:        types.RelayFormatClaude,
-			quality:   RequestConverterQualityDiscouraged,
+			converter:      ConverterGeminiContentToClaude,
+			advancedCustom: true,
+			from:           types.RelayFormatGemini,
+			to:             types.RelayFormatClaude,
+			quality:        RequestConverterQualityDiscouraged,
 		},
 		{
 			converter:      requestConverterGeminiToResponses,

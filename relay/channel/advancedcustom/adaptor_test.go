@@ -1250,3 +1250,54 @@ func mustAdvancedCustomRawMessage(t *testing.T, value any) []byte {
 	require.NoError(t, err)
 	return raw
 }
+
+func TestClaudeGeminiRoutes(t *testing.T) {
+	const geminiPath = "/v1beta/models/{model}:generateContent"
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("claude-to-gemini/stream=%t", stream), func(t *testing.T) {
+			cfg := &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/messages", UpstreamPath: geminiPath, Converter: relayconvert.ConverterClaudeMessagesToGemini}}}
+			require.NoError(t, cfg.Validate())
+			info := advancedCustomRelayInfo(cfg)
+			info.IsStream = stream
+			info.RelayFormat = types.RelayFormatClaude
+			info.RequestURLPath = "/v1/messages"
+			info.UpstreamModelName = "gemini-test"
+			a := &Adaptor{}
+			c := advancedCustomGinContext(info.RequestURLPath)
+			req, err := a.ConvertClaudeRequest(c, info, &dto.ClaudeRequest{Model: "gemini-test", Stream: &stream, Messages: []dto.ClaudeMessage{{Role: "user", Content: "hello"}}})
+			require.NoError(t, err)
+			require.IsType(t, &dto.GeminiChatRequest{}, req)
+			assert.Equal(t, "hello", req.(*dto.GeminiChatRequest).Contents[0].Parts[0].Text)
+			target, err := a.GetRequestURL(info)
+			require.NoError(t, err)
+			assert.Equal(t, stream, strings.Contains(target, ":streamGenerateContent"))
+			assert.Equal(t, stream, strings.Contains(target, "alt=sse"))
+		})
+		t.Run(fmt.Sprintf("gemini-to-claude/stream=%t", stream), func(t *testing.T) {
+			path := geminiPath
+			if stream {
+				path = strings.Replace(path, ":generateContent", ":streamGenerateContent", 1)
+			}
+			cfg := &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: path, UpstreamPath: "/v1/messages", Converter: relayconvert.ConverterGeminiContentToClaude}}}
+			require.NoError(t, cfg.Validate())
+			info := advancedCustomRelayInfo(cfg)
+			info.RelayFormat = types.RelayFormatGemini
+			info.RelayMode = relayconstant.RelayModeGemini
+			info.RequestURLPath = strings.Replace(path, "{model}", "alias", 1)
+			info.UpstreamModelName = "claude-test"
+			info.IsStream = stream
+			a := &Adaptor{}
+			c := advancedCustomGinContext(info.RequestURLPath)
+			req, err := a.ConvertGeminiRequest(c, info, &dto.GeminiChatRequest{Contents: []dto.GeminiChatContent{{Role: "user", Parts: []dto.GeminiPart{{Text: "hello"}}}}})
+			require.NoError(t, err)
+			require.IsType(t, &dto.ClaudeRequest{}, req)
+			msg := req.(*dto.ClaudeRequest)
+			assert.Equal(t, "claude-test", msg.Model)
+			require.NotNil(t, msg.Stream)
+			assert.Equal(t, stream, *msg.Stream)
+			h := http.Header{}
+			require.NoError(t, a.SetupRequestHeader(c, &h, info))
+			assert.NotEmpty(t, h.Get("anthropic-version"))
+		})
+	}
+}

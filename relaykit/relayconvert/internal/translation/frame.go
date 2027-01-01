@@ -39,7 +39,13 @@ func Frame(info convmeta.Meta, from, to types.RelayFormat, in any, u *dto.Usage)
 	if to == Gemini {
 		var out []dto.GeminiChatCandidate
 		for _, c := range cs {
-			out = append(out, c.asCandidate())
+			candidate := c.asCandidate()
+			if len(candidate.Content.Parts) > 0 || candidate.FinishReason != nil {
+				out = append(out, candidate)
+			}
+		}
+		if len(out) == 0 && u == nil {
+			return nil, false, nil
 		}
 		return oaichat.GeminiOutput(out, u, info), stop, nil
 	}

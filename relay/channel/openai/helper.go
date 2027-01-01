@@ -344,6 +344,7 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 			finalResponses, err := relayconvert.FinalizeChatClaudeFrame(info)
 			if err != nil {
 				info.StreamStatus.MarkFailed(string(types.ErrorCodeBadResponse), "api_error", 0)
+				helper.StreamErrorData(c, info.RelayFormat, types.NewError(err, types.ErrorCodeBadResponse))
 				common.SysLog(common.LogText("error finalizing Claude stream response: %s", err.Error()))
 				return
 			}

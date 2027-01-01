@@ -193,6 +193,8 @@ const (
 	// Same values as relayconvert.ConverterClaudeMessagesToOpenAIResponses,
 	// relayconvert.ConverterGeminiContentToOpenAIResponses and
 	// relayconvert.ConverterOpenAIResponsesToClaudeMessages.
+	advancedCustomConverterClaudeToGemini                  = "claude_messages_to_gemini_generate_content"
+	advancedCustomConverterGeminiToClaude                  = "gemini_generate_content_to_claude_messages"
 	advancedCustomConverterClaudeMessagesToOpenAIResponses = "claude_messages_to_openai_responses"
 	advancedCustomConverterGeminiContentToOpenAIResponses  = "gemini_generate_content_to_openai_responses"
 	advancedCustomConverterOpenAIResponsesToClaudeMessages = "openai_responses_to_claude_messages"
@@ -450,7 +452,7 @@ func matchAdvancedCustomIncomingPathTemplate(configuredPath string, requestPath 
 
 func IsAdvancedCustomConverterAllowed(converter string) bool {
 	switch converter {
-	case advancedCustomConverterNone,
+	case advancedCustomConverterNone, advancedCustomConverterClaudeToGemini, advancedCustomConverterGeminiToClaude,
 		AdvancedCustomConverterSGLangRerank,
 		advancedCustomConverterClaudeMessagesToOpenAIChat,
 		advancedCustomConverterOpenAIChatToClaudeMessages,
@@ -645,7 +647,7 @@ func validateAdvancedCustomConverterPath(index int, incomingPath string, convert
 	switch converter {
 	case advancedCustomConverterNone:
 		return nil
-	case advancedCustomConverterClaudeMessagesToOpenAIChat,
+	case advancedCustomConverterClaudeToGemini, advancedCustomConverterClaudeMessagesToOpenAIChat,
 		advancedCustomConverterClaudeMessagesToOpenAIResponses:
 		if incomingPath == "/v1/messages" {
 			return nil
@@ -662,7 +664,7 @@ func validateAdvancedCustomConverterPath(index int, incomingPath string, convert
 		if incomingPath == "/v1/responses" {
 			return nil
 		}
-	case advancedCustomConverterGeminiContentToOpenAIChat,
+	case advancedCustomConverterGeminiToClaude, advancedCustomConverterGeminiContentToOpenAIChat,
 		advancedCustomConverterGeminiContentToOpenAIResponses:
 		if strings.Contains(incomingPath, ":generateContent") || strings.Contains(incomingPath, ":streamGenerateContent") {
 			return nil

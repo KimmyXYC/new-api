@@ -158,3 +158,22 @@ describe('advanced custom Responses to Anthropic Messages converter', () => {
     })
   })
 })
+
+test('Claude and Gemini routes use the target protocol and credentials', () => {
+  const claude = '/v1/messages'
+  const gemini = '/v1beta/models/{model}:generateContent'
+  const toGemini = 'claude_messages_to_gemini_generate_content'
+  const toClaude = 'gemini_generate_content_to_claude_messages'
+  expect(isAdvancedCustomIncomingPathAllowed(claude, toGemini)).toBe(true)
+  expect(isAdvancedCustomIncomingPathAllowed(gemini, toClaude)).toBe(true)
+  expect(isAdvancedCustomIncomingPathAllowed(claude, toClaude)).toBe(false)
+  expect(isAdvancedCustomIncomingPathAllowed(gemini, toGemini)).toBe(false)
+  expect(getAdvancedCustomConverterDefaults(toGemini, claude)).toEqual({
+    upstream_path: gemini,
+    auth: { type: 'query', name: 'key', value: '{api_key}' },
+  })
+  expect(getAdvancedCustomConverterDefaults(toClaude, gemini)).toEqual({
+    upstream_path: claude,
+    auth: { type: 'header', name: 'x-api-key', value: '{api_key}' },
+  })
+})

@@ -67,9 +67,11 @@ var (
 )
 
 const (
-	requestConverterClaudeToGemini    = "claude_messages_to_gemini_generate_content"
+	requestConverterClaudeToGemini    = ConverterClaudeMessagesToGemini
+	ConverterClaudeMessagesToGemini   = "claude_messages_to_gemini_generate_content"
 	requestConverterClaudeToResponses = ConverterClaudeMessagesToOpenAIResponses
-	requestConverterGeminiToClaude    = "gemini_generate_content_to_claude_messages"
+	requestConverterGeminiToClaude    = ConverterGeminiContentToClaude
+	ConverterGeminiContentToClaude    = "gemini_generate_content_to_claude_messages"
 	requestConverterGeminiToResponses = ConverterGeminiContentToOpenAIResponses
 	requestConverterResponsesToClaude = ConverterOpenAIResponsesToClaudeMessages
 )

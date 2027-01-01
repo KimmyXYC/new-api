@@ -159,6 +159,9 @@ func (s *Stream) write(info convmeta.Meta, e event) ([]any, error) {
 			out = append(out, v)
 		}
 	case Claude:
+		if s.From == Chat && e.kind == "start" {
+			return nil, nil
+		}
 		return s.writeClaude(info, e), nil
 	case Gemini:
 		c := candidate{index: e.choice}
@@ -180,7 +183,19 @@ func (s *Stream) write(info convmeta.Meta, e event) ([]any, error) {
 				b.Content.Parts = append(b.Content.Parts, dto.GeminiPart{ThoughtSignature: raw(token)})
 			}
 		}
-		out = append(out, oaichat.GeminiOutput([]dto.GeminiChatCandidate{b}, s.usage, info))
+		usage := s.usage
+		if s.From == Claude && e.kind == "call" {
+			usage = nil
+		}
+		chunk := oaichat.GeminiOutput([]dto.GeminiChatCandidate{b}, usage, info)
+		if s.From == Responses {
+			chunk.UsageMetadata.BillingUsage = nil
+			if chunk.UsageMetadata.PromptTokenCount == 0 && info != nil {
+				chunk.UsageMetadata.PromptTokenCount = info.GetEstimatePromptTokens()
+				chunk.UsageMetadata.TotalTokenCount += chunk.UsageMetadata.PromptTokenCount
+			}
+		}
+		out = append(out, chunk)
 	case Chat:
 		d := dto.ChatCompletionsStreamResponseChoiceDelta{}
 		var finish *string
@@ -228,10 +243,28 @@ func (s *Stream) Chunk(info convmeta.Meta, v any, u *dto.Usage) ([]any, *dto.Usa
 	if s.closed {
 		return nil, s.usage, nil
 	}
+	if v, ok := v.(*dto.ResponsesStreamResponse); ok {
+		if v.IsFailure() {
+			s.closed = true
+			if u != nil {
+				s.SetStreamUsage(u)
+			}
+			return nil, s.usage, errors.New("upstream responses stream failed")
+		}
+		if s.To == Gemini && v.Type != "response.completed" && v.Type != "response.done" && v.Type != "response.incomplete" {
+			u = &dto.Usage{}
+		}
+	}
+	if s.finished && s.From == Claude && s.To == Gemini && u != nil && s.usage != nil {
+		if u.CompletionTokens == s.usage.CompletionTokens && (u.PromptTokens == 0 || u.PromptTokens == s.usage.PromptTokens) {
+			return nil, s.usage, nil
+		}
+		u = dto.MergeUsageNonZero(dto.MergeUsageNonZero(nil, s.usage), u)
+	}
 	if u != nil {
 		s.SetStreamUsage(u)
 	}
-	if s.tail != nil && s.usage != nil {
+	if s.tail != nil && u != nil {
 		e := *s.tail
 		s.tail = nil
 		s.native = s.histories[e.choice]
@@ -252,6 +285,12 @@ func (s *Stream) Chunk(info convmeta.Meta, v any, u *dto.Usage) ([]any, *dto.Usa
 		return nil, s.usage, err
 	}
 	var out []any
+	if s.From == Gemini && s.To == Chat && !s.started && len(events) > 0 {
+		out, err = s.write(info, event{part: part{kind: "start"}})
+		if err != nil {
+			return nil, s.usage, err
+		}
+	}
 	if len(events) == 0 && s.finished && s.To == Gemini && u != nil {
 		return []any{oaichat.GeminiOutput(nil, s.usage, info)}, s.usage, nil
 	}
@@ -297,6 +336,9 @@ func (s *Stream) Chunk(info convmeta.Meta, v any, u *dto.Usage) ([]any, *dto.Usa
 			s.histories[e.choice] = s.native
 		}
 		if e.kind == "finish" {
+			if s.From == Claude && e.text == "length" {
+				s.order = nil
+			}
 			frames, err := s.flushCalls(info, e.choice)
 			if err != nil {
 				return nil, s.usage, err
@@ -305,7 +347,7 @@ func (s *Stream) Chunk(info convmeta.Meta, v any, u *dto.Usage) ([]any, *dto.Usa
 			s.finished = true
 			s.completed[e.choice] = true
 			s.histories[e.choice] = s.native
-			if s.To == Claude && s.usage == nil {
+			if s.To == Claude && (s.usage == nil || s.From == Chat && u == nil) {
 				s.tail = &e
 				continue
 			}
@@ -381,7 +423,7 @@ func (s *Stream) Finalize(info convmeta.Meta) ([]any, *dto.Usage, error) {
 		out = append(out, s.writeClaude(info, event{part: part{kind: "finish", text: "stop"}})...)
 		return out, s.usage, nil
 	}
-	if !s.finished && s.To == Gemini && len(s.order) > 0 {
+	if !s.finished && s.From != Claude && s.To == Gemini && (len(s.order) > 0 || s.From == Responses && s.usage != nil) {
 		frames, err := s.flushCalls(info, 0)
 		if err != nil {
 			return nil, s.usage, err
@@ -391,11 +433,18 @@ func (s *Stream) Finalize(info convmeta.Meta) ([]any, *dto.Usage, error) {
 		if err != nil {
 			return nil, s.usage, err
 		}
-		return append(out, finishFrames...), s.usage, nil
+		out = append(out, finishFrames...)
+		if s.From == Responses && s.usage != nil {
+			out = append(out, oaichat.GeminiOutput(nil, s.usage, info))
+		}
+		return out, s.usage, nil
 	}
 	if !s.finished && s.To == Chat && s.From == Gemini {
 		frames, err := s.write(info, event{part: part{kind: "finish", text: "stop"}})
-		return frames, s.usage, err
+		if err != nil {
+			return nil, s.usage, err
+		}
+		out = append(out, frames...)
 	}
 	if s.Writer != nil {
 		var events []oaichat.ChatToResponsesStreamEvent

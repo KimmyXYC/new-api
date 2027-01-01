@@ -263,6 +263,20 @@ func Response(info convmeta.Meta, target types.RelayFormat, v any, u *dto.Usage)
 		}
 		if len(r.choices) > 0 {
 			r.choices[0].annotations = a
+			// Responses may carry both a summary and raw reasoning. Keep the
+			// designated reasoning text and message boundaries exactly once.
+			c := &r.choices[0]
+			kept := c.parts[:0]
+			for _, p := range c.parts {
+				if p.kind != "text" && p.kind != "thinking" {
+					kept = append(kept, p)
+				}
+			}
+			c.parts = kept
+			c.add(part{kind: "text", text: oairesponses.ExtractAssistantTextFromResponses(x)})
+			if reasoning := oairesponses.ExtractReasoningTextFromResponses(x); reasoning != "" {
+				c.add(part{kind: "thinking", text: reasoning})
+			}
 		}
 	}
 	return r.render(info, target)

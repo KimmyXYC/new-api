@@ -82,6 +82,12 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 	switch converter {
 	case relayconvert.ConverterNone:
 		return a.claudeAdaptor.ConvertClaudeRequest(c, info, request)
+	case relayconvert.ConverterClaudeMessagesToGemini:
+		result, err := service.ConvertRequestByID(c, info, converter, request)
+		if err != nil {
+			return nil, err
+		}
+		return result.Value, nil
 	case relayconvert.ConverterClaudeMessagesToOpenAIChat:
 		return a.convertCrossProtocolChatRequest(c, info, converter, request)
 	case relayconvert.ConverterClaudeMessagesToOpenAIResponses:
@@ -100,6 +106,12 @@ func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayIn
 	switch converter {
 	case relayconvert.ConverterNone:
 		return a.geminiAdaptor.ConvertGeminiRequest(c, info, request)
+	case relayconvert.ConverterGeminiContentToClaude:
+		result, err := service.ConvertRequestByID(c, info, converter, request)
+		if err != nil {
+			return nil, err
+		}
+		return result.Value, nil
 	case relayconvert.ConverterGeminiContentToOpenAIChat:
 		return a.convertCrossProtocolChatRequest(c, info, converter, request)
 	case relayconvert.ConverterGeminiContentToOpenAIResponses:
@@ -340,9 +352,9 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 		relayconvert.ConverterGeminiContentToOpenAIChat:
 		return a.openaiAdaptor.DoResponse(c, resp, info)
 	case relayconvert.ConverterOpenAIChatToClaudeMessages,
-		relayconvert.ConverterOpenAIResponsesToClaudeMessages:
+		relayconvert.ConverterOpenAIResponsesToClaudeMessages, relayconvert.ConverterGeminiContentToClaude:
 		return a.claudeAdaptor.DoResponse(c, resp, info)
-	case relayconvert.ConverterOpenAIChatToGeminiContent:
+	case relayconvert.ConverterOpenAIChatToGeminiContent, relayconvert.ConverterClaudeMessagesToGemini:
 		return a.geminiAdaptor.DoResponse(c, resp, info)
 	case relayconvert.ConverterOpenAIResponsesToGemini:
 		return a.geminiAdaptor.DoResponse(c, resp, info)
@@ -539,7 +551,7 @@ func applyUpstreamPathTemplate(upstreamPath string, info *relaycommon.RelayInfo)
 func shouldUseGeminiStreamURL(converter string, info *relaycommon.RelayInfo) bool {
 	return info != nil &&
 		info.IsStream &&
-		(converter == relayconvert.ConverterOpenAIChatToGeminiContent ||
+		(converter == relayconvert.ConverterClaudeMessagesToGemini || converter == relayconvert.ConverterOpenAIChatToGeminiContent ||
 			converter == relayconvert.ConverterOpenAIResponsesToGemini ||
 			(converter == relayconvert.ConverterNone && info.RelayFormat == types.RelayFormatGemini))
 }
@@ -556,7 +568,7 @@ func useGeminiStreamGenerateContentURL(parsedURL *url.URL) {
 }
 
 func shouldApplyClaudeHeaders(converter string, info *relaycommon.RelayInfo) bool {
-	return converter == relayconvert.ConverterOpenAIChatToClaudeMessages ||
+	return converter == relayconvert.ConverterGeminiContentToClaude || converter == relayconvert.ConverterOpenAIChatToClaudeMessages ||
 		converter == relayconvert.ConverterOpenAIResponsesToClaudeMessages ||
 		(converter == relayconvert.ConverterNone && info != nil && info.RelayFormat == types.RelayFormatClaude)
 }
